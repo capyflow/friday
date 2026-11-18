@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -184,12 +185,22 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 			if compareVersions(curLatest, avail) > 0 {
 				avail = curLatest // npm 真值比 registry 条目新（常态）
 			}
+			// 已装版本：优先清单里的 version 戳，其次启动参数里的 <包名>@<版本>
+			// token（内置条目升级流只改 token，戳与 token 都要看）。两者都没有的
+			// 是 unpinned 形态——npx 每次启动解析最新，天然跟随新版，不报升级。
+			// 此前 a.Version=="" 一律判可升级，会把 unpinned 的常青 agent 永远标成
+			// 有新版（2026-11-18 改）。
+			have := a.Version
+			pinned := have != ""
+			if pkg, idx := npxPackageToken(a.Args); idx >= 0 {
+				have = strings.TrimPrefix(a.Args[idx], pkg+"@")
+				pinned = true
+			}
 			// LatestVersion 必须与 UpdateAvailable 用同一个 avail：两者分家时前端会
 			// 拿 npm 的旧值当「升级目标」，把 v2.180.0 → v2.179.2 这种降级当升级展示
 			// （2026-11-06 实测）。
 			v.LatestVersion = avail
-			v.UpdateAvailable = avail != "" &&
-				(a.Version == "" || compareVersions(avail, a.Version) > 0)
+			v.UpdateAvailable = pinned && avail != "" && compareVersions(avail, have) > 0
 			if e.Check == "" { // registry 条目：注册即已安装
 				v.Installed = true
 				v.Path = a.Command
@@ -198,10 +209,6 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 		out = append(out, v)
 	}
 
-	// 内置精选（编译期固定，同 id 覆盖官方条目）。
-	for _, e := range catalog {
-		add(e, "builtin")
-	}
 	// 官方注册表（拉取失败静默降级为仅内置）。npx 条目顺带查 npm latest 真值：
 	// registry 的 Npx.Package 自带版本号（"@scope/name@1.2.3"），要剥出纯包名
 	// 再问 npm——带版本查 latest 会被 npm 以 HTTP 400 拒掉。
@@ -217,7 +224,7 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 			builtinPkgs[pkg] = true
 		}
 	}
-	pkgs := make([]string, 0, len(entries))
+	pkgs := make([]string, 0, len(entries)+len(catalog))
 	pkgSeen := map[string]bool{}
 	entryPkg := map[string]string{} // entryID → 纯包名
 	for _, re := range entries {
@@ -232,7 +239,22 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 		entryPkg[re.ID] = name
 		pkgs = append(pkgs, name)
 	}
+	// 内置模板的包并入同一次 npm 真值查询：注册表同包条目被去重后，内置卡是
+	// 该包唯一的升级入口，没有 npm 真值它就永远不报「可升级」。
+	for _, e := range catalog {
+		if pkg := templatePkg(e.Template.Args); pkg != "" && !pkgSeen[pkg] {
+			pkgSeen[pkg] = true
+			pkgs = append(pkgs, pkg)
+		}
+	}
 	npmVer := m.npmLatest(ctx, pkgs, refresh)
+
+	// 内置精选（编译期固定，同 id 覆盖官方条目）。curLatest 按模板包名取 npm
+	// 真值（registry 条目同款，add() 据此判升级）。
+	for _, e := range catalog {
+		curLatest = npmVer[templatePkg(e.Template.Args)]
+		add(e, "builtin")
+	}
 	for _, re := range entries {
 		if seen[re.ID] {
 			continue
@@ -310,6 +332,15 @@ type InstallResult struct {
 func (m *Manager) Install(ctx context.Context, id string) (InstallResult, error) {
 	for _, e := range catalog {
 		if e.ID == id {
+			// 已注册且启动参数带 <包名>@<版本> → 原位升级（与 registry 条目同款）：
+			// token 换成 npm latest、其余参数原样保留，不跑全局安装也不新建条目
+			//——否则同包的两张卡（内置+注册表）会各注册一个 agent，正是 2026-11-18
+			// codex/codex-acp 重复的成因。
+			if ag, ok := m.cfgFn().Normalized().Agent(e.Template.Name); ok {
+				if _, tokIdx := npxPackageToken(ag.Args); tokIdx >= 0 {
+					return m.upgradeNpx(ctx, ag)
+				}
+			}
 			return m.installBuiltin(ctx, e)
 		}
 	}

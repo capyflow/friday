@@ -279,3 +279,125 @@ func TestTemplatePkg(t *testing.T) {
 		}
 	}
 }
+
+// TestCatalogBuiltinUpgradeBadge 守护「内置卡也能报可升级」。
+//
+// 注册表同包条目被去重后（见 TestCatalogRegistryPackageDedup），内置卡是该
+// 适配器包唯一的升级入口。内置模板不带版本号，升级目标取 npm 真值，已装
+// 版本取清单 version 戳 / 参数里的 <pkg>@ver token——codex 钉在 2.6.0 而
+// npm 已 2.7.0 时必须亮徽标，否则适配器出新版用户没有任何入口可见。
+func TestCatalogBuiltinUpgradeBadge(t *testing.T) {
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": "1", "agents": []map[string]any{}})
+	}))
+	defer regSrv.Close()
+	oldURL, oldHTTP := registryURLFn, registryHTTP
+	registryURLFn = func() string { return regSrv.URL }
+	registryHTTP = regSrv.Client()
+	defer func() { registryURLFn, registryHTTP = oldURL, oldHTTP }()
+
+	var fail atomic.Bool
+	npmSrv, _ := newNpmTestSrv(t, map[string]string{"@agentclientprotocol/codex-acp": "2.7.0"}, &fail)
+	withNpmSrv(t, npmSrv)
+
+	cfg := testConfig(t)
+	cfg.Agents = []config.AcpAgentConfig{{
+		Name:    "codex",
+		Command: "npx",
+		Args:    []string{"-y", "-p", "@agentclientprotocol/codex-acp@2.6.0", "codex-acp"},
+		Version: "2.6.0",
+	}}
+	m := newTestManager(t, &cfg, nil, nil)
+	m.registryBase = t.TempDir()
+
+	var found *CatalogView
+	for _, v := range m.Catalog(context.Background(), true) {
+		if v.ID == "codex" {
+			found = &v
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("目录里应有内置 codex 条目")
+	}
+	if !found.UpdateAvailable {
+		t.Fatalf("钉在 2.6.0 而 npm 已 2.7.0，内置卡应报可升级，got LatestVersion=%q", found.LatestVersion)
+	}
+	if found.LatestVersion != "2.7.0" {
+		t.Fatalf("LatestVersion = %q, want 2.7.0（升级目标必须与徽标同源）", found.LatestVersion)
+	}
+}
+
+// TestCatalogUnpinnedAgentNoBadge 守护「unpinned 的常青 agent 不报可升级」。
+// npx -p <包>（无版本号）每次启动解析最新，天然跟随新版；旧逻辑在
+// a.Version=="" 时一律判可升级，会把这类 agent 永远标成有新版。
+func TestCatalogUnpinnedAgentNoBadge(t *testing.T) {
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": "1", "agents": []map[string]any{}})
+	}))
+	defer regSrv.Close()
+	oldURL, oldHTTP := registryURLFn, registryHTTP
+	registryURLFn = func() string { return regSrv.URL }
+	registryHTTP = regSrv.Client()
+	defer func() { registryURLFn, registryHTTP = oldURL, oldHTTP }()
+
+	var fail atomic.Bool
+	npmSrv, _ := newNpmTestSrv(t, map[string]string{"@zed-industries/claude-code-acp": "9.9.9"}, &fail)
+	withNpmSrv(t, npmSrv)
+
+	cfg := testConfig(t)
+	cfg.Agents = []config.AcpAgentConfig{{
+		Name:    "claude",
+		Command: "npx",
+		Args:    []string{"-y", "-p", "@zed-industries/claude-code-acp", "claude-code-acp"},
+	}}
+	m := newTestManager(t, &cfg, nil, nil)
+	m.registryBase = t.TempDir()
+
+	for _, v := range m.Catalog(context.Background(), true) {
+		if v.ID == "claude-code" {
+			if v.UpdateAvailable {
+				t.Fatalf("claude 未钉版本（npx 启动即最新），不应报可升级")
+			}
+			return
+		}
+	}
+	t.Fatal("目录里应有内置 claude-code 条目")
+}
+
+// TestInstallBuiltinUpgradesInPlace 守护「内置卡一键升级走原位 token 替换」。
+// 升级必须改现有 codex 条目的版本 token 并保留参数形态，而不是照模板新建
+// codex-acp 条目——后者正是 2026-11-18 清单里 codex/codex-acp 并存的成因。
+func TestInstallBuiltinUpgradesInPlace(t *testing.T) {
+	var fail atomic.Bool
+	npmSrv, _ := newNpmTestSrv(t, map[string]string{"@agentclientprotocol/codex-acp": "2.7.0"}, &fail)
+	withNpmSrv(t, npmSrv)
+
+	cfg := testConfig(t)
+	cfg.Agents = []config.AcpAgentConfig{{
+		Name:    "codex",
+		Command: "npx",
+		Args:    []string{"-y", "-p", "@agentclientprotocol/codex-acp@2.6.0", "codex-acp"},
+		Version: "2.6.0",
+	}}
+	m := newTestManager(t, &cfg, nil, nil)
+	m.registryBase = t.TempDir()
+
+	res, err := m.Install(context.Background(), "codex")
+	if err != nil {
+		t.Fatalf("内置条目对已注册钉版 agent 应原位升级: %v", err)
+	}
+	if !res.AlreadyRegistered {
+		t.Fatal("应复用现有条目（AlreadyRegistered），不得新建")
+	}
+	if res.Version != "2.7.0" || res.Template.Version != "2.7.0" {
+		t.Fatalf("升级目标应为 npm latest 2.7.0，got res=%q template=%q", res.Version, res.Template.Version)
+	}
+	if res.Template.Name != "codex" {
+		t.Fatalf("升级应落在 codex 条目上，got %q", res.Template.Name)
+	}
+	want := []string{"-y", "-p", "@agentclientprotocol/codex-acp@2.7.0", "codex-acp"}
+	if strings.Join(res.Template.Args, " ") != strings.Join(want, " ") {
+		t.Fatalf("参数应只换版本 token，形态原样保留：got %v, want %v", res.Template.Args, want)
+	}
+}
