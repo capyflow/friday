@@ -852,15 +852,14 @@ fn desktop_port() -> u16 {
     }
 }
 
-/// 清理旧版外置内核布局的遗留（<数据目录>/bin/friday）：内核改为随包分发后，
-/// 这份旧种子不再被运行，留着会让人误以为它还在生效。尽力清理，失败保留。
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 防多开：再次启动 → 唤起已有主窗口。
+            // 走 show_main_window：与托盘「显示 Friday」同一条路（含 webview 恢复
+            // 与重绘），否则这条唤起路径还会撞上黑屏。
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
+                show_main_window(&win);
             }
         }))
         .plugin(tauri_plugin_shell::init())
@@ -913,7 +912,7 @@ fn main() {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         if !handle.state::<Kernel>().quitting.load(Ordering::SeqCst) {
                             api.prevent_close();
-                            let _ = cloned.hide();
+                            hide_main(&cloned);
                         }
                     }
                 });
@@ -951,6 +950,10 @@ fn main() {
                     app.state::<Kernel>().quitting.store(true, Ordering::SeqCst);
                     quit_kernel(app);
                 }
+                // 点 Dock 图标唤回：窗口被 Cmd+W 藏起来后，这是最自然的唤回入口。
+                // 不处理它的话，用户点了 Dock 图标什么也不会发生（窗口还藏着）。
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => show_main(app),
                 _ => {}
             }
         });
@@ -958,10 +961,46 @@ fn main() {
 
 fn show_main(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+        show_main_window(&win);
     }
+}
+
+/// 隐藏主窗口（Cmd+W / 关闭窗口时）：窗口藏到托盘，进程与内核继续活着。
+///
+/// 为什么连 webview 一起藏：macOS 上 `NSWindow.orderOut` 只是把窗口移出屏幕，
+/// 里面的 WKWebView 仍处于「可见」状态。WebKit 会把这种不可见窗口里的图层
+/// 当成可丢弃的（volatile layer），等窗口重新 orderFront 时往往**不会重绘**——
+/// 用户看到的就是一片黑（macOS 26 上尤其明显）。把 webview 一起 setHidden，
+/// 让 WebKit 走「真正隐藏 → 真正显示」的路径，重新显示时图层会重建。
+fn hide_main(win: &tauri::WebviewWindow) {
+    let _ = win.as_ref().hide(); // 先藏 webview（Webkit 的图层状态由它决定）
+    let _ = win.hide(); // 再藏窗口
+}
+
+/// 显示主窗口：先恢复 webview、再显示窗口，最后强制重绘一次。
+///
+/// 为什么最后还要「重绘一次」：WKWebView 的图层在隐藏→显示后偶尔仍是旧的
+/// （尺寸/偏移对不上就会留一条黑边，或整片不刷新）。改一次窗口尺寸能逼
+/// WebKit 重新布局并重绘——这是 Tauri 上游 issue #14843 建议的绕法。
+fn show_main_window(win: &tauri::WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.as_ref().show(); // 恢复 webview（对应 hide_main 里的藏）
+    let _ = win.show();
+    let _ = win.set_focus();
+    repaint_main(win);
+}
+
+/// 逼 WebKit 重新布局与重绘：把窗口尺寸 +1px 再改回原值。
+///
+/// 尺寸变化会让 WKWebView 重新布局并重绘画层，绕开「隐藏后图层没重建」的黑屏。
+/// 失败无所谓：只是少一次重绘，不影响窗口正常显示。
+fn repaint_main(win: &tauri::WebviewWindow) {
+    let Ok(size) = win.outer_size() else { return };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height + 1));
+    let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
