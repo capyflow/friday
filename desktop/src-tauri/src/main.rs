@@ -1225,6 +1225,20 @@ fn ensure_service(data_dir: &Path) -> bool {
             "安装内核服务",
         );
     }
+    // 服务自身要先核对：plist 在、它指向的内核二进制也在、版本与随包一致。
+    // 不核对的话，一份指向已删掉二进制的 plist 会一直躺在那儿——launchd 每次
+    // spawn 都 EX_CONFIG 失败，用户退出 Friday 后内核就没人拉起（表现是
+    // 「只能重启客户端」）。通不过就重装一次（service install 会重新拷贝
+    // 二进制并重写 plist）。
+    let bundled_v = run_capture(&bin, &["--version"]);
+    if !service_is_healthy(data_dir, bundled_v.clone()) {
+        eprintln!("[外壳] 内核服务不完整（plist 或其二进制缺失/版本不符），重装…");
+        return run_kernel_tool(
+            &bin,
+            &["service", "install", "--data-dir", &dir_arg],
+            "重装内核服务",
+        );
+    }
     if read_kernel_addr(data_dir)
         .map(|a| probe_kernel(&a))
         .unwrap_or(false)
@@ -1232,7 +1246,6 @@ fn ensure_service(data_dir: &Path) -> bool {
         return true;
     }
     eprintln!("[外壳] 内核服务已装但未响应，检查版本并重启…");
-    let bundled_v = run_capture(&bin, &["--version"]);
     let installed_v = run_capture(&data_dir.join("bin").join("friday"), &["--version"]);
     if bundled_v.is_some() && bundled_v == installed_v {
         return run_kernel_tool(&bin, &["service", "start"], "启动内核服务");
@@ -1242,6 +1255,26 @@ fn ensure_service(data_dir: &Path) -> bool {
         &["service", "install", "--data-dir", &dir_arg],
         "升级并重启内核服务",
     )
+}
+
+/// 服务自身是否健康：plist 在、它指向的内核二进制也在、版本与随包内核一致。
+fn service_is_healthy(data_dir: &Path, bundled_v: Option<String>) -> bool {
+    if !service_plist_path().exists() {
+        return false;
+    }
+    if !service_binary_present(data_dir) {
+        return false;
+    }
+    let installed = data_dir.join("bin").join("friday");
+    match bundled_v {
+        Some(v) => run_capture(&installed, &["--version"]) == Some(v),
+        None => true,
+    }
+}
+
+/// 服务安装的内核二进制是否就位（<数据目录>/bin/friday）。
+fn service_binary_present(data_dir: &Path) -> bool {
+    data_dir.join("bin").join("friday").is_file()
 }
 
 /// attach 尝试：读 kernel.addr → 探测 /api/session。wait=true 时轮询约 20 秒
@@ -1742,6 +1775,27 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn service_health_requires_installed_binary() {
+        // 服务不健康的情形：plist 在，但它指向的内核二进制没了
+        // （一体包改造后 <数据目录>/bin/friday 被清过，plist 却还指着它）。
+        // 这种状态下 launchd 每次 spawn 都 EX_CONFIG 失败，内核没人拉起。
+        let dir = fixture_dir("svc-missing-bin");
+        let missing = dir.join("bin").join("friday");
+        assert!(!missing.is_file());
+        assert!(!service_binary_present(&dir));
+    }
+
+    #[test]
+    fn service_health_detects_present_binary() {
+        // 二进制在：这一步要认得出来（否则永远判定不健康、每次启动都重装）。
+        let dir = fixture_dir("svc-has-bin");
+        let bin = dir.join("bin").join("friday");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"fake").unwrap();
+        assert!(service_binary_present(&dir));
     }
 
     #[test]
