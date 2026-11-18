@@ -467,7 +467,11 @@ type Manager struct {
 	turnCancels map[string]context.CancelFunc
 	lastCfg     config.AcpConfig // Reload 的差异比较基准
 	path        string           // acp-threads.json（工作区与会话同一份投影）
-	cfgFn       func() config.AcpConfig
+	// inflight 记「正在跑的那一轮」的现场（见 inflight.go）：轮中途进程退出，
+	// 重启后据此把这一轮已发生的内容还原成一条「已中断」的正文，而不是凭空
+	// 消失。轮末清掉。
+	inflight *inflightStore
+	cfgFn    func() config.AcpConfig
 	// langFn 取 app 设置的回复语言（内置 agent 与外部 agent 共用同一个值）。
 	// 未注入时按默认中文处理——语言规则永远要发，不能因为没装配就少一条。
 	langFn   func() string
@@ -882,6 +886,7 @@ func NewManager(cfgFn func() config.AcpConfig, approver *approval.Queue, path st
 		path:        path,
 		cfgFn:       cfgFn,
 		approver:    approver,
+		inflight:    newInflightStore(path),
 	}
 	// 自带一条事件总线：没装配全局总线时，ACP 侧的事件仍然有地方去
 	// （订阅端点照常工作）。启动装配时用 SetBus 换成全局那一条，
@@ -944,6 +949,8 @@ func NewManager(cfgFn func() config.AcpConfig, approver *approval.Queue, path st
 	}
 	// 投影加载完再收尾会话记录：会话已删而记录还在的（旧版本或删在半路）当孤儿清掉。
 	m.pruneSessionRecords()
+	// 还原「上次跑一半被进程退出带走的那一轮」：见 restoreInflight。
+	m.restoreInflight()
 	return m
 }
 
@@ -2118,6 +2125,17 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	}
 	m.mu.Unlock()
 
+	// 这一轮刚开始就记一份「现场」（见 inflight.go）：用户发了什么、agent 答到哪。
+	//
+	// 为什么必须提前记：这一轮的 user/assistant 正文原本要到轮末 appendTurnLocked
+	// 才写进投影。轮中途进程退出（内核被杀、服务重启、崩溃）时那一段永不执行
+	// → 这一轮问的什么、答到哪，整轮蒸发；重开看到的是一条空会话（历史上还留下过
+	// 「有标题、messages 为空」的半截状态——标题被别处更早的 saveLocked 顺带写盘）。
+	// 现场只写独立小文件，主投影的顺序与内容完全不动（正常轮次的语义不能变）。
+	//
+	// 放在锁外：写文件是 IO，不该占着 m.mu 让别的会话排队。
+	m.writeInflight(th, turnID, text, imageFileIDs(imgs))
+
 	// prompt 块：图片在前、文本在后（与主聊天"图片先注入"的惯例一致）。
 	blocks := make([]acp.ContentBlock, 0, len(imgs)+1)
 	for _, img := range imgs {
@@ -2156,6 +2174,22 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	// （进程内消费者），与总线互不影响。
 	// 广播用的钩子：重试这类生命周期消息要走总线，别的端也得看见。
 	turnHooks := m.turnHooks(hooks, acpSession(id), turnID, origin)
+	// 回答每 flush 一段就把「已产出的正文」续写进现场（见 inflight.go）：
+	// 这一轮中途进程被带走时，重启后靠它还原「答到哪」。
+	// 钩子包一层：原文照投（事件总线要原样转发），另把累计正文续写进现场。
+	baseOnText := turnHooks.OnText
+	var answerMu sync.Mutex
+	var answerBuf strings.Builder
+	turnHooks.OnText = func(t string) {
+		if baseOnText != nil {
+			baseOnText(t)
+		}
+		answerMu.Lock()
+		answerBuf.WriteString(t)
+		answer := answerBuf.String()
+		answerMu.Unlock()
+		m.appendInflightAnswer(th, turnID, answer)
+	}
 	sink := newTurnSink(turnHooks, th.Agent)
 	lv.addSink(sink)
 
@@ -2418,6 +2452,10 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 			m.rewriteRecordFor(id)
 		}
 	}
+	// 这一轮已经收尾了（正文已落进投影，或会话已被删），现场可以撤掉——
+	// 下次启动不该把这一轮再还原一遍。放在落盘之后：先落成功再撤现场，
+	// 中途失败就留着现场（宁可多还原一次，也别把「已发生的内容」弄丢）。
+	m.clearInflight(id)
 
 	// 记账：维度 acp:<agent>。金额恒缺失（配额在对面，实测 cost.amount=0），
 	// 成本页按现有未知模型口径显示。
@@ -2453,6 +2491,17 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		})
 	}
 	return result, runErr
+}
+
+// imageFileIDs 取这轮随消息发出的图片的上传 ID 列表（投影里回显原图用）。
+func imageFileIDs(imgs []Image) []string {
+	files := make([]string, 0, len(imgs))
+	for _, img := range imgs {
+		if img.ID != "" {
+			files = append(files, img.ID)
+		}
+	}
+	return files
 }
 
 // appendTurnLocked 把本轮问答追加进投影（调用方须持 m.mu）。

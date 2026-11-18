@@ -376,7 +376,10 @@ const stateLabel = { idle: '空闲', running: '对话中', interrupted: '已中�
 // 轮次结束原因：agent 给的是协议里的英文枚举，直接摊在轮末脚注上没人看得懂，
 // 中文是对用户唯一有意义的说法（「已中断」比 "cancelled" 一眼就知道发生了什么）。
 const STOP_LABEL = { cancelled: '已中断', max_tokens: '达到输出上限',
-  refusal: '模型拒绝回答', error: '本轮失败', paused: '已暂停' }
+  refusal: '模型拒绝回答', error: '本轮失败', paused: '已暂停',
+  // interrupted：进程退出/服务重启把这一轮带走了（服务端还原的历史，
+  // 见 internal/acp/inflight.go）。别显示英文原样。
+  interrupted: '进程退出中断' }
 function stopText(s) { return STOP_LABEL[s] || s }
 
 // 工作区 → 会话的两级栏。排序按主流 agent 工具的项目栏习惯：置顶优先，其余按
