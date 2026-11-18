@@ -179,3 +179,48 @@ func TestInflightRestoreSkipsDeletedThread(t *testing.T) {
 		t.Fatal("已删的会话不该被现场还原出来")
 	}
 }
+
+// TestE2EInflightSurvivesKill 端到端：模拟「轮次进行到一半、进程被杀」，
+// 再新建 Manager（= 重启内核），看已发生的内容是否还原并落进投影。
+func TestE2EInflightSurvivesKill(t *testing.T) {
+	f := &fakeAgent{promptScript: defaultScript}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	// 手工模拟「轮次进行到一半、进程被杀」：现场文件里有用户消息与半截回答，
+	// 主投影里什么都没有（这正是 appendTurnLocked 没执行的样子）。
+	m.writeInflight(m.threads[th.ID], "turn-x", "请检查一下构建产物", nil)
+	m.appendInflightAnswer(m.threads[th.ID], "turn-x", "正在检查，已经看到 3 个产物文件")
+
+	dir := filepath.Dir(m.path)
+	m.Close()
+
+	// 重启：新建 Manager（读同一份投影 + 同一份现场）。
+	m2 := NewManager(func() config.AcpConfig { return testConfig(t) }, nil, filepath.Join(dir, "threads.json"))
+	t.Cleanup(m2.Close)
+
+	got, ok := m2.Get(th.ID)
+	if !ok {
+		t.Fatal("重启后会话丢了")
+	}
+	if len(got.Messages) != 3 {
+		t.Fatalf("应有三条（user/assistant/note），实际 %d: %+v", len(got.Messages), got.Messages)
+	}
+	if got.Messages[0].Role != "user" || got.Messages[0].Text != "请检查一下构建产物" {
+		t.Fatalf("用户消息不对: %+v", got.Messages[0])
+	}
+	if got.Messages[1].Role != "assistant" || !strings.Contains(got.Messages[1].Text, "3 个产物文件") {
+		t.Fatalf("已产出正文不对: %+v", got.Messages[1])
+	}
+	if got.Messages[2].Role != "note" {
+		t.Fatalf("缺中断说明: %+v", got.Messages[2])
+	}
+	// 落盘确认：还原的内容真的写进了投影文件（不是只在内存里）。
+	data, err := os.ReadFile(filepath.Join(dir, "threads.json"))
+	if err != nil {
+		t.Fatalf("读投影失败: %v", err)
+	}
+	if !strings.Contains(string(data), "请检查一下构建产物") {
+		t.Fatal("还原的内容没有落进投影")
+	}
+}
