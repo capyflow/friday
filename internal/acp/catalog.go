@@ -109,6 +109,21 @@ var catalog = []CatalogEntry{
 	},
 }
 
+// templatePkg 取启动模板参数里的适配器包名（<pkg>@<ver> 或 -p <pkg> 两种形态），
+// 用于目录按包去重。npxPackageToken 只认带版本号的 token（at > 0 守卫会跳过
+// 裸 scoped 包名），所以 -p 形态在这里单独兜。取不到返回空串。
+func templatePkg(args []string) string {
+	if pkg, idx := npxPackageToken(args); idx >= 0 {
+		return pkg
+	}
+	for i := 1; i < len(args); i++ {
+		if args[i-1] == "-p" {
+			return args[i]
+		}
+	}
+	return ""
+}
+
 // CatalogView 是目录条目 + 本机状态。
 type CatalogView struct {
 	CatalogEntry
@@ -191,6 +206,17 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 	// registry 的 Npx.Package 自带版本号（"@scope/name@1.2.3"），要剥出纯包名
 	// 再问 npm——带版本查 latest 会被 npm 以 HTTP 400 拒掉。
 	entries := m.registryIndex(ctx, refresh)
+	// 内置精选已覆盖的适配器包不再从官方注册表重复出卡：同一个 npx 包两边各
+	// 有一个条目（如 @agentclientprotocol/codex-acp 同时是内置 Codex（OpenAI）
+	// 与注册表 codex-acp 的底层包），两张卡都能各自「添加」进清单，用户会得到
+	// 两个指向同一个包的 agent（2026-11-18 实测：codex 2.6.0 与 codex-acp 2.7.0
+	// 并存，26 个会话绑前者、后者零绑定）。
+	builtinPkgs := map[string]bool{}
+	for _, e := range catalog {
+		if pkg := templatePkg(e.Template.Args); pkg != "" {
+			builtinPkgs[pkg] = true
+		}
+	}
 	pkgs := make([]string, 0, len(entries))
 	pkgSeen := map[string]bool{}
 	entryPkg := map[string]string{} // entryID → 纯包名
@@ -210,6 +236,9 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 	for _, re := range entries {
 		if seen[re.ID] {
 			continue
+		}
+		if pkg, ok := entryPkg[re.ID]; ok && builtinPkgs[pkg] {
+			continue // 与内置精选同包，跳过防重复出卡
 		}
 		ce, supported := re.toCatalogEntry(m.registryBase)
 		if !supported && len(re.Distribution.Binary) == 0 {

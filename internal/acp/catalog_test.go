@@ -192,3 +192,90 @@ func TestCatalogScopedNpxEntriesUseBinForm(t *testing.T) {
 		}
 	}
 }
+
+// TestCatalogRegistryPackageDedup 守护「内置精选已覆盖的包不再从注册表出卡」。
+//
+// 场景：@agentclientprotocol/codex-acp 同时是内置 Codex（OpenAI）与注册表
+// codex-acp 的底层包。两张卡都能各自「添加」，清单里就出现两个指向同一个
+// 适配器包的 agent（2026-11-18 实测：codex 2.6.0 与 codex-acp 2.7.0 并存，
+// 26 个会话绑前者、后者零绑定）。与内置同包的注册表条目必须直接跳过，
+// 不同包的注册表条目不受影响。
+func TestCatalogRegistryPackageDedup(t *testing.T) {
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version": "1",
+			"agents": []map[string]any{
+				{
+					"id":      "codex-acp",
+					"name":    "Codex",
+					"version": "2.7.0",
+					"distribution": map[string]any{
+						"npx": map[string]any{
+							"package": "@agentclientprotocol/codex-acp@2.7.0",
+						},
+					},
+				},
+				{
+					"id":      "codebuddy-code",
+					"name":    "Codebuddy Code",
+					"version": "2.185.0",
+					"distribution": map[string]any{
+						"npx": map[string]any{
+							"package": "@tencent-ai/codebuddy-code@2.185.0",
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer regSrv.Close()
+	oldURL, oldHTTP := registryURLFn, registryHTTP
+	registryURLFn = func() string { return regSrv.URL }
+	registryHTTP = regSrv.Client()
+	defer func() { registryURLFn, registryHTTP = oldURL, oldHTTP }()
+
+	var fail atomic.Bool
+	npmSrv, _ := newNpmTestSrv(t, map[string]string{
+		"@agentclientprotocol/codex-acp": "2.7.0",
+		"@tencent-ai/codebuddy-code":     "2.185.0",
+	}, &fail)
+	withNpmSrv(t, npmSrv)
+
+	cfg := testConfig(t)
+	m := newTestManager(t, &cfg, nil, nil)
+	m.registryBase = t.TempDir()
+
+	ids := map[string]bool{}
+	for _, v := range m.Catalog(context.Background(), true) {
+		ids[v.ID] = true
+	}
+	if ids["codex-acp"] {
+		t.Fatal("注册表 codex-acp 与内置 Codex（OpenAI）同包，不应再出卡")
+	}
+	if !ids["codex"] {
+		t.Fatal("内置 Codex（OpenAI）条目应保留")
+	}
+	if !ids["codebuddy-code"] {
+		t.Fatal("不同包的注册表条目不受去重影响")
+	}
+}
+
+// TestTemplatePkg 守护包名提取的两种形态：带版本 token 与 -p 裸 scoped 包
+//（npxPackageToken 的 at > 0 守卫会跳过裸 scoped 包名，必须由 -p 分支兜住）。
+func TestTemplatePkg(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-y", "-p", "@agentclientprotocol/codex-acp", "codex-acp"}, "@agentclientprotocol/codex-acp"},
+		{[]string{"-y", "-p", "@agentclientprotocol/codex-acp@2.7.0", "codex-acp"}, "@agentclientprotocol/codex-acp"},
+		{[]string{"-y", "@tencent-ai/codebuddy-code@2.185.0", "--acp"}, "@tencent-ai/codebuddy-code"},
+		{[]string{"acp"}, ""},
+		{[]string{"--experimental-acp"}, ""},
+	}
+	for _, c := range cases {
+		if got := templatePkg(c.args); got != c.want {
+			t.Errorf("templatePkg(%v) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}
