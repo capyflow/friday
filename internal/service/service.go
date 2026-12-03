@@ -162,9 +162,68 @@ func Status() string {
 		}
 	}
 	if pid != "" && pid != "0" {
+		// plist 用 caffeinate 包了一层（外出常驻），launchctl 报的 pid 是 caffeinate 的；
+		// 对用户有意义的是内核自己的 pid，内核才是真正在服务的那一个。
+		if kp := kernelPID(); kp != "" {
+			pid = kp
+		}
 		return fmt.Sprintf("运行中（state=%s pid=%s）", state, pid)
 	}
 	return fmt.Sprintf("已加载未运行（state=%s）", state)
+}
+
+// dataDirOfPlist 从 plist 反解数据目录（plist 的 ProgramArguments 里有 --data-dir）。
+func dataDirOfPlist() string {
+	plist, err := PlistPath()
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(plist)
+	if err != nil {
+		return ""
+	}
+	const key = "<string>--data-dir</string>"
+	i := strings.Index(string(b), key)
+	if i < 0 {
+		return ""
+	}
+	rest := string(b)[i+len(key):]
+	const open = "<string>"
+	j := strings.Index(rest, open)
+	if j < 0 {
+		return ""
+	}
+	rest = rest[j+len(open):]
+	k := strings.Index(rest, "</string>")
+	if k < 0 {
+		return ""
+	}
+	return rest[:k]
+}
+
+// kernelPID 找出真正的内核进程 pid（plist 的主进程是 caffeinate）。
+// 用 pgrep -f 认「--service --data-dir <数据目录>」这条命令行，
+// 命中多个时取 pid 最小的一个（先启动的那个是本体）。
+func kernelPID() string {
+	dir := dataDirOfPlist()
+	if dir == "" {
+		return ""
+	}
+	out, err := exec.Command("pgrep", "-f", "--service --data-dir "+dir).Output()
+	if err != nil {
+		return ""
+	}
+	best := ""
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if best == "" || line < best {
+			best = line
+		}
+	}
+	return best
 }
 
 // ---------- 内部 ----------
@@ -229,8 +288,16 @@ func writePlist(dataDir string, port int) error {
 <dict>
     <key>Label</key>
     <string>%s</string>
+    <!-- 外出常驻：caffeinate -i 在内核存活期间阻止「空闲休眠」。
+         没有它，笔记本用电池时 1 分钟就进睡眠（pmset 实测），手机随即连不上——
+         「人在外面、家里电脑还开着」这个前提直接不成立。
+         -i 只拦空闲休眠：用户主动合盖/关机仍照常生效，不会让机器「关不掉」。
+         macOS 自带 /usr/bin/caffeinate，不需要额外装东西；
+         非 macOS 或路径不存在时，launchd 这一项会被忽略，内核照常跑。 -->
     <key>ProgramArguments</key>
     <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
         <string>%s</string>
         <string>--service</string>
         <string>--data-dir</string>
