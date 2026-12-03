@@ -167,6 +167,13 @@ admin:
   # tls:
   #   enabled: true
   #   port: 45679
+  #   # 额外写进证书 SAN 的域名：手机用**域名**连时该域名必须在证书 SAN 里，
+  #   # 否则浏览器/PWA 判定主机名不符直接拒绝连接。外出时用 Tailscale 的
+  #   # MagicDNS 名（如 aaron-mac.tail757fa4.ts.net）或自有域名走反派都填这里。
+  #   # 写进来的域名也会出现在桌面端「设置 → 手机连接」的地址列表里。
+  #   extraDomains: []
+  #   # 额外写进证书 SAN 的 IP：网卡上扫不到的固定地址用它（如反代上游）。
+  #   extraIPs: []
   # 启动预置账号（可选，须同时提供）：设置后每次启动以它覆盖账号文件里的账号。
   # 环境变量 FRIDAY_ADMIN_USERNAME / FRIDAY_ADMIN_PASSWORD 优先于下面两个字段。
   # username: aaron

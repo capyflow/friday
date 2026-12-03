@@ -9,7 +9,7 @@ import (
 // TestFingerprintPEM 指纹：64 位 hex、同一证书两次一致、文件缺失返回空串。
 func TestFingerprintPEM(t *testing.T) {
 	dir := t.TempDir()
-	if _, _, _, err := EnsureCerts(dir); err != nil {
+	if _, _, _, err := EnsureCerts(dir, nil, nil); err != nil {
 		t.Fatalf("EnsureCerts: %v", err)
 	}
 	fp := FingerprintPEM(filepath.Join(dir, leafCertName))

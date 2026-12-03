@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	vhttp "github.com/capyflow/vortexv3/server/http"
@@ -67,34 +68,81 @@ func (s *Server) redeemPairCode(code string) bool {
 	return true
 }
 
-// handlePairInfo 生成配对码与二维码（需登录）。url 带 &fp=<叶子证书指纹>：
-// 手机 APP 扫码即把指纹一并拿到（二维码来自电脑屏幕，属带外可信通道），
-// 无需 TOFU 确认；fp 对浏览器侧无影响（PWA 只读 pair 参数）。
+// handlePairInfo 生成配对码与二维码（需登录）。
+//
+// url 带 &fp=<叶子指纹> &cafp=<CA 指纹>：手机 APP 扫码即把指纹一并拿到（二维码来自
+// 电脑屏幕，属带外可信通道），无需 TOFU 确认。cafp 是**稳定基准**——叶子证书在
+// SAN 变化时会重签、指纹随之变，CA 指纹恒定，壳按它 pin 才不会每次换网络都要
+// 重新人工确认。fp 保留给旧版壳。
+//
+// 同时下发全部可达入口（endpoints）：人在外面时电脑的局域网 IP 不可达，得换成
+// 隧道地址或域名——把现成入口一次列清楚，用户照着填，不用自己猜。
 func (s *Server) handlePairInfo(ctx *vhttp.Context) error {
 	if !s.tlsReady() {
 		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{
 			"error": "未开启局域网门（admin.tls.enabled），无法生成手机配对链接",
 		})
 	}
-	ip := LANIPv4()
-	if ip == "" {
+	code, expires := s.newPairCode()
+	caFP := s.caFingerprint()
+	leafFP := s.leafFingerprint()
+
+	// 每个入口配一张二维码：同一个配对码，不同入口地址。扫哪张就连哪条路。
+	type epInfo struct {
+		Endpoint
+		URL string `json:"url"`
+		QR  string `json:"qr"`
+	}
+	ends := s.reachableEndpoints()
+	infos := make([]epInfo, 0, len(ends))
+	for _, ep := range ends {
+		u := fmt.Sprintf("%s?pair=%s&fp=%s&cafp=%s", ep.URL, code, leafFP, caFP)
+		png, err := qrcode.Encode(u, qrcode.Medium, 512)
+		if err != nil {
+			continue // 单个入口出码失败不影响其余入口
+		}
+		infos = append(infos, epInfo{Endpoint: ep, URL: u, QR: base64.StdEncoding.EncodeToString(png)})
+	}
+	if len(infos) == 0 {
 		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{
-			"error": "本机没有局域网 IP（无网卡或纯回环环境），手机无法直连",
+			"error": "本机没有可用地址（无网卡且未配置域名），手机无法直连",
 		})
 	}
-	code, expires := s.newPairCode()
-	url := fmt.Sprintf("https://%s:%d/mobile?pair=%s&fp=%s", ip, s.tlsPort, code, s.leafFP)
-	png, err := qrcode.Encode(url, qrcode.Medium, 512)
-	if err != nil {
-		return ctx.JsonResponse(vhttp.Codes.InternalError, map[string]string{"error": "生成二维码失败"})
-	}
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
-		"url":       url,
-		"qr":        base64.StdEncoding.EncodeToString(png),
-		"fp":        s.leafFP,
+		"url":       infos[0].URL,
+		"qr":        infos[0].QR,
+		"fp":        leafFP,
+		"cafp":      caFP,
+		"endpoints": infos,
 		"expiresAt": expires.UTC().Format(time.RFC3339),
 		"caURL":     "/friday-ca.crt",
 	})
+}
+
+// leafFingerprint 取当前叶子证书指纹（重签后随之更新，不下发过期值）。
+func (s *Server) leafFingerprint() string {
+	if s.certReloader != nil {
+		if fp := s.certReloader.LeafFingerprint(); fp != "" {
+			return fp
+		}
+	}
+	return s.leafFP
+}
+
+// caFingerprint 取当前 CA 指纹（热加载器优先，回退到数据目录里的 ca.crt）。
+func (s *Server) caFingerprint() string {
+	if s.certReloader != nil {
+		if fp := s.certReloader.CAFingerprint(); fp != "" {
+			return fp
+		}
+	}
+	return FingerprintPEM(filepath.Join(s.tlsDir, "ca.crt"))
+}
+
+// reachableEndpoints 列出当前可用的手机接入地址（局域网 / 隧道 / 域名）。
+func (s *Server) reachableEndpoints() []Endpoint {
+	extraDomains, extraIPs := s.tlsExtraSANs()
+	return ReachableEndpoints(s.tlsPort, extraDomains, extraIPs)
 }
 
 // FingerprintPEM 证书 PEM 文件的 SHA-256 指纹（hex 小写 64 位）；文件缺失或

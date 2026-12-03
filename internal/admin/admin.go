@@ -139,6 +139,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,13 +258,20 @@ type Server struct {
 	startedAt     time.Time
 	// TLS 局域网门（手机直连）：Start 时挂载成功才置 tlsPort/caPEM，配对与
 	// CA 下载都依赖它们（pair.go / cert.go）。
-	tlsPort     int
-	caPEM       []byte
-	leafFP      string // 叶子证书 SHA-256 指纹（hex），随配对 URL 下发供壳 pin
-	tls         *TLSOptions
-	tlsListener net.Listener
-	pairMu      sync.Mutex
-	pair        *pairState // 当前一次性配对码（内存单条，pair.go）
+	tlsPort int
+	caPEM   []byte
+	leafFP  string // 叶子证书 SHA-256 指纹（hex），随配对 URL 下发供壳 pin
+	// certReloader 管着可热更新的叶子证书：地址集变了自动重签（见 cert.go）。
+	certReloader *CertReloader
+	// tlsDir 证书目录（数据目录 tls/），CA 指纹回退读取用。
+	tlsDir string
+	// tlsExtra 显式指定的额外 SAN（域名/IP），来自配置 admin.tls。
+	tlsExtraDomains []string
+	tlsExtraIPs     []string
+	tls             *TLSOptions
+	tlsListener     net.Listener
+	pairMu          sync.Mutex
+	pair            *pairState // 当前一次性配对码（内存单条，pair.go）
 }
 
 // Options 汇总管理后台的构建参数。
@@ -307,10 +316,31 @@ type Options struct {
 type TLSOptions struct {
 	Port int
 	Dir  string
+	// ExtraDomains 额外写进证书 SAN 的域名（自建域名、Tailscale MagicDNS 名等）。
+	// 手机用域名连时，域名必须在 SAN 里，否则浏览器/PWA 判定主机名不符直接拒绝。
+	ExtraDomains []string
+	// ExtraIPs 额外写进证书 SAN 的 IP（网卡上扫不到的固定地址，如反代上游）。
+	ExtraIPs []string
 }
 
+// certWatchInterval 证书 SAN 巡检间隔：地址集变了就重签并热加载。
+const certWatchInterval = 30 * time.Second
+
 // SetTLS 设置局域网 HTTPS 门参数（Start 之前调用；不调 = 不启用）。
-func (s *Server) SetTLS(o TLSOptions) { s.tls = &o }
+func (s *Server) SetTLS(o TLSOptions) {
+	s.tls = &o
+	s.tlsDir = o.Dir
+	s.tlsExtraDomains = o.ExtraDomains
+	s.tlsExtraIPs = o.ExtraIPs
+}
+
+// tlsExtraSANs 取显式配置的额外 SAN（域名/IP）。
+func (s *Server) tlsExtraSANs() ([]string, []string) {
+	if s.tls == nil {
+		return nil, nil
+	}
+	return s.tls.ExtraDomains, s.tls.ExtraIPs
+}
 
 // SetBus 注入会话事件总线（Start 之前调用）。
 //
@@ -608,29 +638,40 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}()
 	if o := s.tls; o != nil {
-		certPath, keyPath, caPEM, err := EnsureCerts(o.Dir)
+		// 证书走热加载器：地址集变了（换 Wi-Fi、Tailscale 上线）会自动重签，
+		// 不必重启内核就能让手机用新地址连上（见 cert.go CertReloader）。
+		reloader, err := NewCertReloader(o.Dir, o.ExtraDomains, o.ExtraIPs, certWatchInterval)
 		if err != nil {
 			log.Printf("[TLS] 局域网门证书初始化失败，手机直连不可用: %v", err)
 		} else {
-			tlsCfg, err := TLSConfig(certPath, keyPath)
+			caPEM, err := os.ReadFile(filepath.Join(o.Dir, "ca.crt"))
 			if err != nil {
-				log.Printf("[TLS] 局域网门启动失败: %v", err)
+				log.Printf("[TLS] 读取 CA 证书失败，手机端无法安装信任: %v", err)
 			} else {
+				tlsCfg := &tls.Config{
+					GetCertificate: reloader.GetCertificate,
+					MinVersion:     tls.VersionTLS12,
+				}
 				tlsL, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", o.Port))
 				if err != nil {
 					log.Printf("[TLS] 局域网门监听 0.0.0.0:%d 失败: %v", o.Port, err)
 				} else {
 					s.caPEM = caPEM
 					s.tlsPort = o.Port
-					s.leafFP = FingerprintPEM(certPath)
+					s.certReloader = reloader
+					s.leafFP = reloader.LeafFingerprint()
 					s.tlsListener = tls.NewListener(tlsL, tlsCfg)
 					go func() {
 						if err := server.Serve(s.tlsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 							log.Printf("[管理后台] HTTPS 服务退出: %v", err)
 						}
 					}()
+					go reloader.Watch(ctx)
 					if ip := LANIPv4(); ip != "" {
 						log.Printf("[网页入口-局域网] https://%s:%d/mobile（手机首次连接先装 CA：/friday-ca.crt）", ip, o.Port)
+					}
+					for _, ep := range s.reachableEndpoints() {
+						log.Printf("[网页入口-%s] %s", ep.Kind, ep.URL)
 					}
 				}
 			}

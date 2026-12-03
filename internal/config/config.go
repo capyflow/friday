@@ -146,6 +146,13 @@ type TLSConfig struct {
 	Enabled *bool `yaml:"enabled"`
 	// Port HTTPS 监听端口（默认 45679）。
 	Port int `yaml:"port"`
+	// ExtraDomains 额外写进证书 SAN 的域名。手机用**域名**连时该域名必须在 SAN
+	// 里，否则浏览器/PWA 判定主机名不符直接拒绝连接。典型场景：自有域名走反代、
+	// Tailscale 的 MagicDNS 名（aaron-mac.tail757fa4.ts.net）。
+	// 写进来的域名同样出现在桌面端「手机连接」页的入口列表里。
+	ExtraDomains []string `yaml:"extraDomains"`
+	// ExtraIPs 额外写进证书 SAN 的 IP。网卡上扫不到的固定地址用它（如反代上游）。
+	ExtraIPs []string `yaml:"extraIPs"`
 }
 
 // IsEnabled 返回 TLS 局域网门是否开启（未配置时默认关闭）。
