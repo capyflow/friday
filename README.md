@@ -280,6 +280,36 @@ npm run build    # 产物写回 internal/admin/webdist/，重新 go build 即生
 后手机访问 `http://localhost:45678/mobile`（无需证书，secure context 由
 localhost 满足）。
 
+**外出时用手机连家里电脑**（人在外面、家里电脑还开着）：
+
+手机与电脑连的是同一个内核，走 Tailscale 就能直连，不必有公网 IP：
+
+1. 电脑与手机都装 Tailscale 并加入同一 tailnet
+2. 电脑端「设置 → 手机连接」生成配对码 → 页面上会列出所有可用入口
+   （局域网 IP / **Tailscale 隧道地址** / 自定义域名），选 Tailscale 那条扫码
+3. 隧道地址变更（Tailscale 换 IP、换网）时，证书会自动重签并热加载，
+   **不必重启电脑端**，手机重连即可
+
+证书信任的基准是 **CA 指纹**（不是叶子指纹）：叶子证书在地址变化时会重签、
+指纹跟着变，而 CA 指纹恒定，所以换地址不必重新人工确认。页面上显示的
+「证书指纹（CA，重签不变）」就是手机该核对的那一串。
+
+想用自有域名走反代，把域名加进 `config.yaml` 的 `admin.tls.extraDomains`
+——域名必须在证书 SAN 里，否则浏览器与 PWA 会判定主机名不符直接拒绝连接：
+
+```yaml
+admin:
+  tls:
+    enabled: true
+    port: 45679
+    extraDomains: ["friday.example.com"]
+    extraIPs: []
+```
+
+> 外出常驻：macOS 上内核以 launchd 服务常驻，plist 用 `caffeinate -i` 包裹，
+> 电池供电时机器不再 1 分钟就进睡眠（否则手机随即断连）。只拦空闲休眠，
+> 用户主动合盖/关机仍照常生效。
+
 **打包 APP（Android）**：`android/build.sh` 产出 `android/friday-mobile.apk`
 （debug 签名，自用分发）。壳 = 极薄 WebView 加载 `/mobile`，
 比浏览器多两件事：**登录页记住服务端地址**（输一次 `电脑IP:45679` 即可）与
