@@ -26,6 +26,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.security.MessageDigest;
@@ -38,15 +39,26 @@ import java.security.cert.X509Certificate;
  * 服务器不在线时给一张人话错误页、扫码（把桌面端二维码带回来）。
  * 大脑与界面全部在 Go 内核与 web/src/mobile（见 README「手机端」）。
  *
- * 证书策略：连接时校验服务器叶子证书 SHA-256 指纹——扫码进来的指纹随二维码
- * 一起拿到（电脑屏幕属带外可信通道），直接 pin；手输地址走 TOFU，首次连接
- * 展示指纹人工确认一次。电脑换网重签证书后指纹变化，会再确认一次（预期）。
+ * 证书策略：信任锚是「签发服务器的 CA 证书」的 SHA-256 指纹，不是叶子证书指纹。
+ * 叶子证书在换 IP / 换域名时会被重新签发，指纹跟着变，用它做信任锚会导致每换一个
+ * 入口（局域网 IP / Tailscale IP / 自定义域名）都要重新人工确认一次；CA 私钥只留在
+ * 内核数据目录里、证书重签时 CA 本身不变，指纹恒定，跨入口复用同一份信任。
+ * 扫码进来的指纹随二维码一起拿到（电脑屏幕属带外可信通道），直接 pin；
+ * 手输地址走 TOFU，首次连接展示 CA 指纹人工确认一次。
  */
 public class MainActivity extends AppCompatActivity {
 
     private static final String PREFS = "friday_mobile";
     private static final String KEY_ADDR = "server_addr";
     private static final String KEY_FP_PREFIX = "pinned_fp_";
+    /**
+     * 地址簿：SharedPreferences 里存一段 JSON 数组（每项 origin/label/last），
+     * 按 last 倒序、最多 {@link #MAX_ADDR_BOOK} 条。外出时可能要连同一台电脑的
+     * 多个入口（局域网 IP / Tailscale IP / Tailscale 域名 / 自定义域名），
+     * 每次连上的地址记一条，切换时一键换 origin，不必重新手输。
+     */
+    private static final String KEY_ADDR_BOOK = "addr_book";
+    private static final int MAX_ADDR_BOOK = 10;
     /** 供网页调用的原生桥名：window.FridayNative（见 web/src/mobile/native.js）。 */
     private static final String BRIDGE = "FridayNative";
 
@@ -58,6 +70,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView offlineAddr;
     private TextView offlineDetail;
     private EditText addrInput;
+    /** 地址簿区块（连接视图里「连接 / 扫码配对」按钮下方），空列表时整块不渲染。 */
+    private LinearLayout addrBookBox;
     private WebView webView;
     private boolean webReady = false;
     private volatile String currentOrigin = null;
@@ -128,6 +142,7 @@ public class MainActivity extends AppCompatActivity {
         connectView.setVisibility(View.VISIBLE);
         webView.setVisibility(View.GONE);
         offlineView.setVisibility(View.GONE);
+        refreshAddrBook(); // 每次回到连接页都重画：地址簿可能刚被连接动作改过
     }
 
     /**
@@ -197,6 +212,14 @@ public class MainActivity extends AppCompatActivity {
         row.addView(scan, scanLp);
 
         connectView.addView(row, rowLp);
+
+        // 地址簿区块：内容由 refreshAddrBook 填，空列表时整块隐藏（不留空白占位）
+        addrBookBox = new LinearLayout(this);
+        addrBookBox.setOrientation(LinearLayout.VERTICAL);
+        addrBookBox.setPadding(0, dp(18), 0, 0);
+        addrBookBox.setVisibility(View.GONE);
+        connectView.addView(addrBookBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView foot = new TextView(this);
         foot.setText("服务端地址 = 电脑的局域网 IP + 局域网门端口\n（电脑端「设置 → 手机连接」可查看）");
@@ -346,7 +369,11 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         String origin = uri.getScheme() + "://" + uri.getAuthority();
-        String fp = uri.getQueryParameter("fp");
+        // 优先 pin CA 指纹（cafp）：CA 跨证书重签不变，跨入口（局域网 IP /
+        // Tailscale IP / 域名）通用，是稳定的信任锚；旧服务端没有 cafp 时
+        // 回退用叶子指纹 fp，保证兼容已装的旧版 APP / 老二维码。
+        String fp = uri.getQueryParameter("cafp");
+        if (fp == null || fp.length() != 64) fp = uri.getQueryParameter("fp");
         if (fp != null && fp.length() == 64) {
             pinFingerprint(origin, fp); // 扫码即带外可信通道：指纹随码校验，直接 pin
         }
@@ -378,6 +405,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void openWebView(String origin, String fullUrl) {
         currentOrigin = origin;
+        // 每次连接（手输 / 扫码 / 地址簿切换 / 网页改地址）都把 origin 记进地址簿，
+        // 同一 origin 只留一条并置为最近使用——它是「我常连哪几台电脑」的索引。
+        rememberOrigin(origin);
         webReady = false;
         connectView.setVisibility(View.GONE);
         offlineView.setVisibility(View.GONE);
@@ -395,8 +425,9 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 // SslCertificate.saveState() 的 Bundle 黑科技在部分机型（实测三星）
                 // 取不出证书字节 → 无法算指纹。改为后台对目标主机做一次真实 TLS
-                // 探测拿叶子证书（trust-all 只为取字节，不作为信任依据），拿到
-                // 指纹后再决定 pin/proceed 或弹 TOFU。探测期间 handler 挂起加载。
+                // 探测拿证书链（trust-all 只为取字节，不作为信任依据），按
+                // probeFingerprint 的规则取 CA 指纹，再决定 pin/proceed 或弹 TOFU。
+                // 探测期间 handler 挂起加载（探测在后台线程，不卡 UI）。
                 android.net.Uri uri = android.net.Uri.parse(currentOrigin == null ? "" : currentOrigin);
                 final String host = uri.getHost();
                 final int port = uri.getPort() > 0 ? uri.getPort() : 443;
@@ -430,7 +461,11 @@ public class MainActivity extends AppCompatActivity {
         };
     }
 
-    /** SSL 决策（UI 线程）：已 pin 指纹直接放行；否则弹 TOFU；拿不到证书拒绝。 */
+    /**
+     * SSL 决策（UI 线程）：已 pin 指纹直接放行；否则弹 TOFU；拿不到证书拒绝。
+     * fp 是 CA 指纹（见 probeFingerprint），所以弹窗展示的是「CA 指纹」——
+     * 桌面端「设置 → 手机连接」页显示的也是 CA 指纹，两边同一个基准才对得上。
+     */
     private void decideSsl(SslErrorHandler handler, String host, String fp, boolean pinnedOk) {
         if (pinnedOk) {
             handler.proceed();
@@ -441,25 +476,41 @@ public class MainActivity extends AppCompatActivity {
             handler.cancel();
             return;
         }
-        new AlertDialog.Builder(this)
+        AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("是否信任此服务器？")
-                .setMessage("证书指纹 (SHA-256)：\n" + groupFingerprint(fp)
-                        + "\n\n请与电脑端「设置 → 手机连接」页核对一致后选择信任。"
+                .setMessage("CA 证书指纹 (SHA-256)：\n" + groupFingerprint(fp)
+                        + "\n\n这是签发服务器证书的 CA 指纹。叶子证书换 IP / 换域名会重签、"
+                        + "指纹会变，而 CA 指纹跨入口保持不变，是稳定的核对基准。"
+                        + "\n请与电脑端「设置 → 手机连接」页核对一致后选择信任。"
                         + "\n（提示：实时通知依赖系统信任的证书，建议同时安装一次 CA："
-                        + currentOrigin + "/friday-ca.crt）")
+                        + (currentOrigin == null ? host : currentOrigin) + "/friday-ca.crt）")
                 .setPositiveButton("信任并继续", (d, w) -> {
-                    pinFingerprint(currentOrigin, fp);
+                    pinHost(host, fp);
                     handler.proceed();
                 })
                 .setNegativeButton("取消", (d, w) -> handler.cancel())
                 .setOnCancelListener(d -> handler.cancel())
                 .show();
+        // 「信任并继续」必须永远可点：老版本存的是叶子指纹，升级后同一个 host
+        // 存的值与新的 CA 指纹必然不等（会判定成「指纹变化」重新确认）。
+        // 万一按钮被禁用，用户就被锁死在「永远连不上」的循环里，所以显式打开。
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
     }
 
     /**
-     * 对 host:port 做一次真实 TLS 握手取叶子证书指纹。信任管理器放行一切——
-     * 我们只要证书字节本身（指纹算完由人眼/扫码带外比对），不在这里做信任决策。
-     * 3 秒超时，失败返回 null。
+     * 对 host:port 做一次真实 TLS 握手，算出「信任锚指纹」。
+     *
+     * 为什么取 CA（证书链上的签发者）而不是叶子：
+     * 叶子证书在服务端换 IP / 换域名时会重新签发，指纹随之改变——用户从局域网
+     * 切到 Tailscale IP 或自己的域名，就必须重新人工确认一次；而 CA 私钥只留在
+     * 内核数据目录里，重签证书时 CA 本身不变，指纹恒定，可以跨入口（局域网 IP /
+     * Tailscale IP / 域名）复用同一份信任锚，「换个网络就连不上」这类循环确认
+     * 也就消失了。
+     *
+     * 链长 ≥2 时取 chain[1]（签发者 CA，与服务端下发的 cafp 参数同源）；
+     * 链长为 1（服务端只发叶子）时回退取 chain[0]。
+     * 信任管理器放行一切——我们只要证书字节本身（指纹算完由人眼/扫码带外比对），
+     * 不在这里做信任决策。3 秒超时，失败返回 null。
      */
     private String probeFingerprint(String host, int port) {
         javax.net.ssl.TrustManager[] trustAll = new javax.net.ssl.TrustManager[]{
@@ -479,8 +530,10 @@ public class MainActivity extends AppCompatActivity {
                 socket.startHandshake();
                 java.security.cert.Certificate[] chain = socket.getSession().getPeerCertificates();
                 if (chain == null || chain.length == 0) return null;
+                // 信任锚取 CA（chain[1]）；只有叶子时回退取 chain[0]
+                java.security.cert.Certificate anchor = chain.length >= 2 ? chain[1] : chain[0];
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
-                byte[] digest = md.digest(chain[0].getEncoded());
+                byte[] digest = md.digest(anchor.getEncoded());
                 StringBuilder sb = new StringBuilder();
                 for (byte b : digest) sb.append(String.format("%02x", b));
                 return sb.toString();
@@ -493,6 +546,13 @@ public class MainActivity extends AppCompatActivity {
     private void pinFingerprint(String origin, String fp) {
         // key 必须与 onReceivedSslError 里的查询一致：getHost() 不含端口
         String host = android.net.Uri.parse(origin).getHost();
+        if (host == null) return;
+        pinHost(host, fp);
+    }
+
+    /** 写入信任锚指纹（CA 指纹）。key 不含端口：同一台电脑换入口端口不变。 */
+    private void pinHost(String host, String fp) {
+        if (host == null || fp == null) return;
         prefs.edit().putString(KEY_FP_PREFIX + host, fp).apply();
     }
 
@@ -504,6 +564,152 @@ public class MainActivity extends AppCompatActivity {
             sb.append(fp, i, Math.min(i + 2, fp.length()));
         }
         return sb.toString();
+    }
+
+    /* ---------- 地址簿（多入口快速切换） ---------- */
+
+    /** 地址簿条目：origin 全量地址、label 显示用（host:port）、last 最近使用时间。 */
+    private static class AddrEntry {
+        final String origin;
+        final String label;
+        final long last;
+        AddrEntry(String origin, String label, long last) {
+            this.origin = origin;
+            this.label = label;
+            this.last = last;
+        }
+    }
+
+    /**
+     * 读地址簿。JSON 解析失败（脏数据、手改过的 prefs、旧格式）一律当空地址簿，
+     * 绝不让 APP 因为读 prefs 而崩——地址簿只是便捷入口，坏了也不该连不上。
+     */
+    private java.util.List<AddrEntry> loadAddrBook() {
+        java.util.List<AddrEntry> list = new java.util.ArrayList<>();
+        String raw = prefs.getString(KEY_ADDR_BOOK, null);
+        if (raw == null || raw.isEmpty()) return list;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String origin = o.optString("origin", "");
+                if (origin.isEmpty()) continue;
+                String label = o.optString("label", "");
+                if (label.isEmpty()) label = originLabel(origin);
+                list.add(new AddrEntry(origin, label, o.optLong("last", 0L)));
+            }
+        } catch (Exception e) {
+            list.clear(); // 脏数据：当作没有地址簿
+        }
+        java.util.Collections.sort(list, new java.util.Comparator<AddrEntry>() {
+            @Override
+            public int compare(AddrEntry a, AddrEntry b) {
+                return Long.compare(b.last, a.last); // 最近使用的排前面
+            }
+        });
+        return list;
+    }
+
+    private void saveAddrBook(java.util.List<AddrEntry> list) {
+        JSONArray arr = new JSONArray();
+        for (AddrEntry e : list) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("origin", e.origin);
+                o.put("label", e.label);
+                o.put("last", e.last);
+            } catch (Exception ignored) {
+                continue; // 单条序列化失败就跳过这一条，不影响其它条目
+            }
+            arr.put(o);
+        }
+        prefs.edit().putString(KEY_ADDR_BOOK, arr.toString()).apply();
+    }
+
+    /**
+     * 记一次连接成功的 origin：同一 origin 只留一条（更新 label 与 last），
+     * 按 last 倒序，超出上限丢最旧的。调用点是所有连接路径的汇合处 openWebView。
+     */
+    private void rememberOrigin(String origin) {
+        if (origin == null || origin.isEmpty()) return;
+        java.util.List<AddrEntry> list = loadAddrBook();
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (list.get(i).origin.equals(origin)) list.remove(i); // 同一地址只保留一条
+        }
+        list.add(new AddrEntry(origin, originLabel(origin), System.currentTimeMillis()));
+        java.util.Collections.sort(list, new java.util.Comparator<AddrEntry>() {
+            @Override
+            public int compare(AddrEntry a, AddrEntry b) {
+                return Long.compare(b.last, a.last);
+            }
+        });
+        while (list.size() > MAX_ADDR_BOOK) {
+            list.remove(list.size() - 1);
+        }
+        saveAddrBook(list);
+    }
+
+    /** 显示用标签：host:port（去掉 scheme），如 192.168.8.148:45679。 */
+    private String originLabel(String origin) {
+        android.net.Uri uri = android.net.Uri.parse(origin);
+        String host = uri.getHost();
+        if (host == null) return origin.replaceFirst("^https://", "");
+        int port = uri.getPort();
+        return port > 0 ? host + ":" + port : host;
+    }
+
+    /**
+     * 渲染地址簿区块：每行 label + 「切换」按钮，点一下就切到该 origin
+     * （复用 openWebView，证书 pin 与地址记忆逻辑照旧）。空列表时整块不渲染，
+     * 不留空白占位。当前地址已在册时标「当前」。
+     */
+    private void refreshAddrBook() {
+        if (addrBookBox == null) return;
+        addrBookBox.removeAllViews();
+        java.util.List<AddrEntry> list = loadAddrBook();
+        if (list.isEmpty()) {
+            addrBookBox.setVisibility(View.GONE);
+            return;
+        }
+        addrBookBox.setVisibility(View.VISIBLE);
+
+        TextView title = new TextView(this);
+        title.setText("已保存的地址");
+        title.setTextSize(13);
+        title.setAlpha(0.6f);
+        title.setPadding(0, 0, 0, dp(6));
+        addrBookBox.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        for (AddrEntry e : list) {
+            final String origin = e.origin;
+            boolean isCurrent = origin.equals(currentOrigin);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(4), 0, dp(4));
+
+            TextView label = new TextView(this);
+            label.setText(isCurrent ? e.label + "（当前）" : e.label);
+            label.setTextSize(15);
+            label.setAlpha(isCurrent ? 1f : 0.85f);
+            label.setSingleLine(true);
+            row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button sw = new Button(this);
+            sw.setText("切换");
+            sw.setOnClickListener(v -> {
+                prefs.edit().putString(KEY_ADDR, origin).apply();
+                openWebView(origin, null); // 与手输地址同一条路径：pin、地址簿、离线页都照旧
+            });
+            row.addView(sw, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            addrBookBox.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
     }
 
     /* ---------- 原生桥（网页 → 壳） ---------- */
