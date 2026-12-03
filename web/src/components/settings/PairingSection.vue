@@ -2,22 +2,48 @@
 // 手机连接（设置 → 数据与系统）：生成一次性配对二维码，手机扫码即以同一内核
 // 登录移动端 PWA。配对链接走 TLS 局域网门（admin.tls），未开启时接口报错引导。
 // 证书信任的三步指引只在出码后展示（操作路径，不是产品说明）。
+//
+// 入口列表：服务端把当前所有可用地址（局域网 / Tailscale 隧道 / 自定义域名）
+// 连同各自的二维码一起下发——人在外面时电脑的局域网 IP 根本不可达，得换成隧道
+// 地址或域名。列出来让人照着挑，不必自己猜「该填哪个地址」。
 import { ref } from 'vue'
 import { api } from '../../api.js'
 import { toast } from '../../store.js'
 
-const info = ref(null) // { url, qr, expiresAt, caURL }
+const info = ref(null) // { url, qr, fp, cafp, endpoints[], expiresAt, caURL }
 const busy = ref(false)
+const activeHost = ref('') // 当前展开二维码的入口
 
 async function generate() {
   if (busy.value) return
   busy.value = true
   try {
     info.value = await api('GET', '/api/pair/info')
+    // 默认展开第一个入口；有多个时用户再点其它入口切换。
+    const eps = info.value.endpoints || []
+    activeHost.value = eps.length ? eps[0].host : ''
   } catch (e) {
     toast(e.message || '生成配对码失败', true)
   } finally {
     busy.value = false
+  }
+}
+
+// endpoints 为空（老服务端）时退回单张二维码。
+const endpoints = () => (info.value && info.value.endpoints) || []
+const shown = () => {
+  const eps = endpoints()
+  if (!eps.length) return info.value ? [{ host: '', kind: '局域网', url: info.value.url, qr: info.value.qr }] : []
+  return eps.filter(e => e.host === activeHost.value)
+}
+
+// 复制地址：外出时不用手打，手机直接粘。
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast('已复制地址')
+  } catch (e) {
+    toast('复制失败，请手动选中复制', true)
   }
 }
 </script>
@@ -30,15 +56,35 @@ async function generate() {
       </button>
     </div>
     <div v-if="info" class="pairing-box">
-      <img class="pairing-qr" :src="'data:image/png;base64,' + info.qr" alt="配对二维码" width="180" height="180">
+      <div class="pairing-qr-col">
+        <img v-for="ep in shown()" :key="ep.host || 'only'" class="pairing-qr"
+             :src="'data:image/png;base64,' + ep.qr" alt="配对二维码" width="180" height="180">
+        <div v-for="ep in shown()" :key="'u-' + (ep.host || 'only')" class="pairing-url-row">
+          <code class="pairing-url">{{ ep.url }}</code>
+          <button class="pairing-copy" type="button" @click="copy(ep.url)">复制</button>
+        </div>
+      </div>
       <div class="pairing-steps">
+        <!-- 入口切换：外出时选隧道地址或域名，别用局域网 IP -->
+        <div v-if="endpoints().length > 1" class="pairing-eps">
+          <span class="pairing-eps-label">选择手机要连的地址</span>
+          <button v-for="ep in endpoints()" :key="ep.host" class="pairing-ep"
+                  :class="{ on: ep.host === activeHost }" type="button"
+                  @click="activeHost = ep.host">
+            <b>{{ ep.kind }}</b>
+            <span class="pairing-dim">{{ ep.host }}</span>
+          </button>
+        </div>
         <p>手机与电脑连同一 Wi-Fi 后：</p>
         <ol>
           <li>浏览器先打开 <a :href="info.caURL" download="friday-ca.crt">{{ info.caURL }}</a>，安装并信任证书
             <span class="pairing-dim">（iOS：设置 → 通用 → VPN与设备管理 → 信任；Android：设置 → 安全 → 加密与凭据）</span></li>
           <li>扫上方二维码（或直接输入下方地址），自动登录</li>
         </ol>
-        <code class="pairing-url">{{ info.url }}</code>
+        <!-- CA 指纹：跨证书重签保持不变，手机核对它就够 -->
+        <p v-if="info.cafp" class="pairing-fp">
+          证书指纹（CA，重签不变）：<code>{{ info.cafp }}</code>
+        </p>
       </div>
     </div>
   </div>
@@ -57,6 +103,23 @@ async function generate() {
   padding: 6px;
   flex: none;
 }
+.pairing-qr-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.pairing-url-row { display: flex; align-items: center; gap: 6px; }
+.pairing-copy {
+  border: 1px solid var(--line, rgba(0,0,0,.12));
+  background: transparent; border-radius: 6px; padding: 2px 8px;
+  font-size: 12px; cursor: pointer; color: inherit;
+}
+.pairing-eps { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.pairing-eps-label { font-size: 12px; opacity: .7; }
+.pairing-ep {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  border: 1px solid var(--line, rgba(0,0,0,.12)); border-radius: 8px;
+  padding: 4px 10px; background: transparent; cursor: pointer; color: inherit;
+  font-size: 12px; text-align: left;
+}
+.pairing-ep.on { border-color: var(--accent, #3b82f6); background: rgba(59,130,246,.08); }
+.pairing-fp { font-size: 12px; opacity: .8; word-break: break-all; }
 .pairing-steps p { margin: 0 0 6px; }
 .pairing-steps ol { margin: 0; padding-left: 20px; }
 .pairing-steps li { margin: 4px 0; }
