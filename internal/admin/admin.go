@@ -75,6 +75,7 @@
 //	GET    /api/acp/auth       agent 登录态与可用认证方式（设置页「认证」面板，需登录）
 //	POST   /api/acp/auth       执行一次认证 {"name","methodId","vars?"}（需登录）
 //	GET    /api/acp/catalog   可安装 agent 目录与本机安装状态（需登录）
+//	GET    /api/acp/cache     npm 缓存目录体积与 _npx 物化目录归属（只读，需登录）
 //	POST   /api/acp/install   执行目录 agent 的官方安装命令并注册（需登录）
 //	GET    /api/acp/dirs      列出某目录的子目录（新建对话选目录用，只读，需登录）
 //	GET    /api/acp/facade    工具门面状态、调用记录与可勾选工具目录（需登录）
@@ -537,6 +538,8 @@ func (s *Server) Handler() http.Handler {
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/auth", s.wrap(s.handleAcpAuth))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/catalog", s.wrap(s.handleAcpCatalog))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/install", s.wrap(s.handleAcpInstall))
+		// npm 缓存目录与物化分布（只读：只报体积与归属，不删不装）。
+		root.AddRouter([]string{http.MethodGet}, "/api/acp/cache", s.wrap(s.handleAcpCache))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/dirs", s.wrap(s.handleAcpDirs))
 		// 工具门面状态与调用记录（设置页「工具门面」卡片）。
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/facade", s.wrap(s.handleAcpFacadeStatus))

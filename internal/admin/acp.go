@@ -23,13 +23,58 @@ import (
 	"github.com/capyflow/friday/internal/trace"
 )
 
+// acpConfigView 是 /api/acp/config 的回显形状：与 config.AcpConfig 同字段，
+// 只是 agents 换成带只读 materializedPath 的版本。配置结构本身不动——
+// config.yaml 的字段结构不能因为一个展示字段而变。
+type acpConfigView struct {
+	config.AcpConfig
+	Agents []acpAgentView `json:"agents,omitempty"`
+}
+
+// acpAgentView 是带只读物化路径的 agent 条目。
+type acpAgentView struct {
+	config.AcpAgentConfig
+	// MaterializedPath 该 agent 的 npx 物化目录绝对路径。走本机二进制、
+	// 或本机还没跑过该 agent（尚未物化）时为空字符串。
+	MaterializedPath string `json:"materializedPath"`
+}
+
 // handleAcpConfigGet 返回智能体配置（已归一化的默认值一并回显）。
+// 每个 agent 额外带一个只读字段 materializedPath：这台 agent 在本机实际用的
+// npm 物化目录在哪儿（agent 生命周期台要显示它）。
 func (s *Server) handleAcpConfigGet(ctx *vhttp.Context) error {
 	cfg := config.AcpConfig{}
 	if s.cfg != nil {
 		cfg = s.cfg.Snapshot().Acp.Normalized()
 	}
-	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"acp": cfg})
+	paths := acp.NpmCacheMaterializedPaths(cfg.Agents)
+	view := acpConfigView{AcpConfig: cfg}
+	view.Agents = make([]acpAgentView, 0, len(cfg.Agents))
+	for _, a := range cfg.Agents {
+		view.Agents = append(view.Agents, acpAgentView{AcpAgentConfig: a, MaterializedPath: paths[a.Name]})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"acp": view})
+}
+
+// handleAcpCache 返回 npm 缓存目录的只读快照：缓存总体积、_cacache 与 _npx 的
+// 分布、每个物化目录装了哪些包、归哪台 agent（或 Friday 自己的工具链），以及
+// 配置钉的版本与盘上实际版本是否对得上。
+//
+// 全程只读：本接口不删、不装、不清缓存——"清理"是另一个动作，得单独评审。
+func (s *Server) handleAcpCache(ctx *vhttp.Context) error {
+	agents, servers := s.acpOwnershipParts()
+	info := acp.NpmCacheInfo(agents, servers)
+	return ctx.JsonResponse(vhttp.Codes.Success, info)
+}
+
+// acpOwnershipParts 取当前配置里的 agent 清单与 MCP 服务器清单：缓存目录的归属
+// 判定要用它们（谁的包算 agent 的、谁的算 Friday 自己的工具链）。
+func (s *Server) acpOwnershipParts() ([]config.AcpAgentConfig, []config.McpServerConfig) {
+	if s.cfg == nil {
+		return nil, nil
+	}
+	snap := s.cfg.Snapshot()
+	return snap.Acp.Normalized().Agents, snap.Mcp.Servers
 }
 
 // handleAcpFacadeStatus 返回工具门面的运行状态、调用记录与可勾选的工具目录
