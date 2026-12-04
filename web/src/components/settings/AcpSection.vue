@@ -3,7 +3,7 @@
 // （配置变化的 agent 回收进程，上下文由下次打开对话时 session/load 尝试恢复）。
 // 「测试」做一次握手诊断：拉起进程 → initialize → 立即回收，最常见的"没登录"
 // 由此变成一句话报错（带 stderr 尾部）。
-import { nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { api } from '../../api.js'
 import { store, setMode, toast } from '../../store.js'
 import { copyText } from '../../clipboard.js'
@@ -101,12 +101,6 @@ function blankAgent() {
   return { name: '', command: '', argsText: '', envText: '', workspace: '', open: false,
            enabled: true, handshakeTimeoutSeconds: 0, sessionTimeoutSeconds: 0,
            authMethod: '', degradeResume: false, oneSessionPerProcess: 'auto', version: '', testing: false, facadeTools: [] }
-}
-// launchText 折叠态摘要：按真实启动形态拼一行（命令 + 空格分隔的参数），
-// 一眼看出是哪个 agent、怎么起的。
-function launchText(a) {
-  const args = (a.argsText || '').split(',').map(s => s.trim()).filter(Boolean)
-  return [a.command, ...args].filter(Boolean).join(' ') || '未填启动命令'
 }
 function toAgent(a) {
   return {
@@ -252,7 +246,7 @@ function focusAgent(name) {
 const auth = reactive({})   // agent 名 → 面板状态
 function authOf(name) {
   if (!auth[name]) {
-    auth[name] = { open: false, loading: false, quick: false, status: null, probedAt: 0,
+    auth[name] = { open: false, loading: false, quick: false, status: null, probedAt: 0, detectedAt: 0,
                    vars: {}, message: '', err: '', busy: '' }
   }
   return auth[name]
@@ -310,7 +304,14 @@ async function probeQuick(a) {
   try {
     const r = await api('GET', '/api/acp/auth?agent=' + encodeURIComponent(a.name) + '&quick=1')
     // 完整探测（probeAuth）的结果更权威，别被快查覆盖。
-    if (p.quick || !p.status) { p.status = r.status || null; p.quick = true }
+    // 快查也是一次检测：它读到的是本机凭据信号，徽章显示「已登录」时得有个时刻。
+    // 记 detectedAt 而不是 probedAt——probedAt 的含义是「刚问过 CLI」，巡检拿它
+    // 判断十分钟内要不要再问一次；快查只读了本机信号，不能算问过 CLI。
+    if (p.quick || !p.status) {
+      p.status = r.status || null
+      p.quick = true
+      p.detectedAt = Date.now()
+    }
   } catch { /* 徽章查失败不打扰人：详情页点「认证」还会再查 */ }
 }
 async function probeAllQuick() {
@@ -469,6 +470,7 @@ function appendTemplate(entry) {
 async function load() {
   loadCatalog()
   loadFacade()
+  loadCache()
   try {
     const r = await api('GET', '/api/acp/config')
     const a = r.acp || {}
@@ -499,6 +501,8 @@ async function load() {
       sessionTimeoutSeconds: x.sessionTimeoutSeconds || 0,
       authMethod: x.authMethod || '',
       version: x.version || '',
+      // 后端给的只读字段：这台 agent 的 npx 物化目录在哪儿（空 = 没物化或走本机二进制）。
+      materializedPath: x.materializedPath || '',
       facadeTools: [...(x.allowedFacadeTools || [])],
     }))
     // 列表里每台 agent 都露一个登录态徽章：先本地快查（毫秒级、不拉进程），
@@ -543,33 +547,223 @@ async function test(a) {
   } catch (e) { show((a.name || 'agent') + '：' + e.message, false) } finally { a.testing = false }
 }
 function addAgent() { cfg.agents.push({ ...blankAgent(), open: true }) }
-function removeAgent(i) { cfg.agents.splice(i, 1) }
+
+// ---------- npm 缓存（只读） ----------
+//
+// 这块回答的是「我清 npm 缓存会不会把 agent 弄坏」：包管理器拉起器（npx 等）
+// 的缓存被收在数据目录 npm-cache/ 下，不在 ~/.npm，所以清系统缓存与 Friday
+// 无关。后端只给只读快照，没有清理接口——清理命令摆出来，人自己跑。
+const cache = ref(null)
+const cacheErr = ref('')
+const stripOpen = ref(false)
+const catalogOpen = ref(false)
+async function loadCache() {
+  try {
+    const r = await api('GET', '/api/acp/cache')
+    // 老内核没这个接口（返回体不是快照形状）：降级成一句说明，页面其余照常。
+    if (!r || typeof r.totalBytes !== 'number') throw new Error('缓存信息不可用')
+    cache.value = r
+    cacheErr.value = ''
+  } catch (e) {
+    cache.value = null
+    cacheErr.value = e.message || ''
+  }
+}
+
+// sizeText 把字节数写成人类读的体积；等宽数字在版面上更齐。
+function sizeText(n) {
+  const v = Number(n) || 0
+  if (v >= 1024 ** 3) return (v / 1024 ** 3).toFixed(1) + ' GB'
+  if (v >= 1024 ** 2) return Math.round(v / 1024 ** 2) + ' MB'
+  if (v >= 1024) return Math.round(v / 1024) + ' KB'
+  return v + ' B'
+}
+function npxBytes() {
+  return (cache.value?.npxDirs || []).reduce((s, d) => s + (d.bytes || 0), 0)
+}
+
+// 目录条目 → 已装 agent：目录条目的 template.name（或 id）就是清单里的 agent 名。
+const catalogByAgent = computed(() => {
+  const m = {}
+  for (const c of catalog.value || []) {
+    const k = c.template?.name || c.id
+    if (k) m[k] = c
+  }
+  return m
+})
+// updatePair 给「当前 → 最新」的版本对。只有新版本确实更高才画箭头
+// （与目录卡片的 upgradeHint 同口径，避免显示成降级）。
+function updatePair(a) {
+  const c = catalogByAgent.value[a.name]
+  if (!c) return null
+  const to = c.latestVersion || c.version
+  const from = a.version || c.version
+  if (!to || !from) return null
+  // 后端已经算过「有没有新版」（官方 registry 与 npm 真值都参与），信它的口径；
+  // 目录条目没这个字段时才自己比版本。
+  if (c.updateAvailable === true) return { from, to }
+  if (c.updateAvailable === false) return null
+  return compareVer(to, from) > 0 ? { from, to } : null
+}
+function sourceLabel(a) {
+  if (a.builtin) return '内置'
+  if (catalogByAgent.value[a.name]) return '目录'
+  return '手动'
+}
+function launchLabel(a) {
+  const cmd = String(a.command || '').split('/').pop() || ''
+  return ['npx', 'pnpm', 'bunx', 'uvx', 'dlx'].includes(cmd) ? 'npx 物化' : '本机二进制'
+}
+function materializedLabel(a) {
+  const p = a.materializedPath || ''
+  if (p) {
+    const m = p.match(/_npx\/([^/]+)$/)
+    return m ? '_npx/' + m[1] : p
+  }
+  return launchLabel(a) === 'npx 物化' ? '未物化（未运行过）' : '本机二进制，无物化副本'
+}
+// detectedAt 是这台 agent 的登录态检测时刻；没查过就说没查过。
+function detectedAt(a) {
+  const p = authOf(a.name)
+  const at = p && (p.probedAt || p.detectedAt)
+  if (!at) return '未检测'
+  const d = new Date(at)
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
+}
+// sourceCounts 数一遍安装来源：npx 物化（会在数据目录里落副本）与本机二进制。
+const sourceCounts = computed(() => {
+  let npx = 0
+  let bin = 0
+  for (const a of cfg.agents || []) {
+    if (a.builtin) continue
+    if (launchLabel(a) === 'npx 物化') npx += 1
+    else bin += 1
+  }
+  return { npx, bin }
+})
+// overviewText 是窄带右侧的摘要：几台、几台登录、几台可更新、几台异常。
+const overviewText = computed(() => {
+  const list = cfg.agents || []
+  const parts = [list.length + ' 台']
+  const logged = list.filter(a => statusOf(a).state === 'logged_in').length
+  const upd = list.filter(a => updatePair(a)).length
+  const unknown = list.filter(a => statusOf(a).state === 'unknown').length
+  if (logged) parts.push(logged + ' 已登录')
+  if (upd) parts.push(upd + ' 可更新')
+  if (unknown) parts.push(unknown + ' 异常')
+  return parts.join(' · ')
+})
+// removeCmd 给「卸包」的手动命令：npx 物化副本删目录，全局 npm 包走 uninstall。
+// 只是给用户复制——后端没有删包的接口，也不该有。
+function removeCmd(a) {
+  const p = a.materializedPath || ''
+  if (p) return 'rm -rf "' + p + '"'
+  const c = catalogByAgent.value[a.name]
+  const cmd = c?.installCmd || ''
+  if (/npm install -g/.test(cmd)) return cmd.replace('npm install -g', 'npm uninstall -g')
+  return ''
+}
+// 移出清单：只从 config.yaml 摘掉条目并回收进程，包一律留着。
+const removing = ref(null)
+function askRemove(a) { removing.value = a }
+function doRemove() {
+  if (!removing.value) return
+  const i = cfg.agents.findIndex(x => x.name === removing.value.name)
+  if (i >= 0) cfg.agents.splice(i, 1)
+  removing.value = null
+  show('已移出清单：包仍在磁盘上，需要时按上面的命令自己清', true)
+}
 
 onMounted(load)
 </script>
 
 <template>
   <div class="acp-settings" :aria-busy="busy">
-    <div class="acp-global">
-      <label class="acp-check">
-        <input v-model="cfg.enabled" type="checkbox">
-        <span>启用智能体（侧栏「智能体」页；启用前先在下方添加 agent 并点「测试」确认已登录）</span>
-      </label>
-      <div class="acp-grid">
-        <label><span>空闲回收（秒）</span><input v-model="cfg.idleKillSeconds" type="number" min="0"></label>
-        <label><span>握手超时（秒）</span><input v-model="cfg.handshakeTimeoutSeconds" type="number" min="1"></label>
-        <label><span>建会话超时（秒）</span><input v-model="cfg.sessionTimeoutSeconds" type="number" min="1"
-                title="session/new 与 session/load 的等待上限：skill 表多的 agent 首启很慢，10 秒建不出会话"></label>
-        <label><span>每会话独立进程</span>
-          <SelectBox v-model="cfg.oneSessionPerProcess" :options="isoOptions"
-                     aria-label="每会话独立进程（全局）"></SelectBox></label>
+    <!-- 保障区：先把「清 npm 缓存会不会弄坏 agent」说清楚，再说清单。 -->
+    <section class="acp-strip">
+      <div class="acp-strip-row">
+        <span class="acp-strip-key">npm 缓存</span>
+        <template v-if="cache">
+          <span class="acp-strip-size">{{ sizeText(cache.totalBytes) }}</span>
+          <span class="acp-strip-bar" aria-hidden="true">
+            <i class="seg npx" :style="{ flexGrow: npxBytes() || 1 }"></i>
+            <i class="seg cacache" :style="{ flexGrow: cache.cacacheBytes || 1 }"></i>
+            <i class="seg other" :style="{ flexGrow: cache.otherBytes || 1 }"></i>
+          </span>
+          <span class="acp-strip-ok">✓ 清 ~/.npm 不影响这里</span>
+        </template>
+        <span v-else class="acp-strip-muted">缓存信息不可用{{ cacheErr ? '（' + cacheErr + '）' : '' }}</span>
+        <span class="acp-strip-sum">{{ overviewText }}</span>
+        <button class="acp-strip-toggle btn sm" type="button" :aria-expanded="stripOpen"
+                @click="stripOpen = !stripOpen">{{ stripOpen ? '收起' : '展开详情' }}</button>
       </div>
-      <p class="meta acp-coldnote">npx 这类「每次现拉包」的启动命令，第一次拉起会自动按 90 秒冷启动预算等；起过一次之后回到上面的握手值。</p>
-      <label class="acp-check">
-        <input v-model="cfg.showThought" type="checkbox">
-        <span>显示 agent 思考流</span>
-      </label>
-    </div>
+
+      <div v-show="stripOpen" class="acp-strip-detail">
+        <div class="acp-strip-sec">
+          <div class="acp-block-head">缓存构成</div>
+          <div class="acp-comp">
+            <span class="acp-comp-row"><i class="sw npx"></i>npx 物化副本<b class="mono">{{ sizeText(npxBytes()) }}</b></span>
+            <span class="acp-comp-row"><i class="sw cacache"></i>tarball 缓存（_cacache）<b class="mono">{{ sizeText(cache?.cacacheBytes) }}</b></span>
+            <span class="acp-comp-row"><i class="sw other"></i>日志与状态文件<b class="mono">{{ sizeText(cache?.otherBytes) }}</b></span>
+            <span class="acp-comp-row"><i class="sw sys"></i>系统 ~/.npm<b class="mono">不碰</b></span>
+          </div>
+          <p class="meta acp-coldnote">清系统 ~/.npm 不影响 Friday：包管理器拉起器（npx 等）的缓存被收在数据目录 npm-cache/ 下。
+            清 tarball 缓存安全（已物化的包不受影响）；清物化副本会让那台 agent 下次启动重新下载（走 90 秒冷启动预算）。
+            当前接口只读，命令要自己跑：</p>
+          <code v-if="cache?.dir" class="mono acp-clean-cmd">rm -rf "{{ cache.dir }}/_cacache"</code>
+        </div>
+
+        <div v-if="cache" class="acp-strip-sec">
+          <div class="acp-block-head">物化目录归属<span class="meta" style="font-weight:450">哪块是谁的</span></div>
+          <div class="acp-npx-grid">
+            <div v-for="d in cache.npxDirs || []" :key="d.hash" class="acp-npx-card" :class="d.kind">
+              <div class="acp-npx-top">
+                <span class="mono acp-npx-hash">_npx/{{ d.hash }}</span>
+                <span class="mono acp-npx-size">{{ sizeText(d.bytes) }}</span>
+              </div>
+              <div class="acp-npx-owner">
+                <template v-if="d.kind === 'agent'">{{ (d.agents || []).join('、') }} 的物化副本</template>
+                <template v-else-if="d.kind === 'tooling'"><b>Friday 自己的工具链，不是 agent —— 别删</b></template>
+                <template v-else>认不出来（不属于任何已配置 agent）</template>
+              </div>
+              <div class="acp-npx-pkgs mono">{{ (d.packages || []).slice(0, 4).join('、') }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="acp-strip-sec">
+          <div class="acp-block-head">安装来源</div>
+          <div class="acp-comp">
+            <span class="acp-comp-row">npx 物化<b class="mono">{{ sourceCounts.npx }} 台</b></span>
+            <span class="acp-comp-row">本机二进制<b class="mono">{{ sourceCounts.bin }} 台</b></span>
+          </div>
+          <p class="meta acp-coldnote">目录里的安装命令固定执行 npm install -g &lt;包&gt;（整条经 sh -c），包装在全局 npm，不在 Friday 内部；
+            启动时 npx 会按版本 pin 在上面的物化目录里再落一份副本。</p>
+        </div>
+
+        <div class="acp-strip-sec acp-policy">
+          <div class="acp-block-head">策略</div>
+          <label class="acp-check">
+            <input v-model="cfg.enabled" type="checkbox">
+            <span>启用智能体（侧栏「智能体」页；启用前先添加 agent 并点「测试」确认已登录）</span>
+          </label>
+          <div class="acp-grid">
+            <label><span>空闲回收（秒）</span><input v-model="cfg.idleKillSeconds" type="number" min="0"></label>
+            <label><span>握手超时（秒）</span><input v-model="cfg.handshakeTimeoutSeconds" type="number" min="1"></label>
+            <label><span>建会话超时（秒）</span><input v-model="cfg.sessionTimeoutSeconds" type="number" min="1"
+                    title="session/new 与 session/load 的等待上限：skill 表多的 agent 首启很慢，10 秒建不出会话"></label>
+            <label><span>每会话独立进程</span>
+              <SelectBox v-model="cfg.oneSessionPerProcess" :options="isoOptions"
+                         aria-label="每会话独立进程（全局）"></SelectBox></label>
+          </div>
+          <label class="acp-check">
+            <input v-model="cfg.showThought" type="checkbox">
+            <span>显示 agent 思考流</span>
+          </label>
+          <p class="meta acp-coldnote">npx 这类「每次现拉包」的启动命令，第一次拉起会自动按 90 秒冷启动预算等；起过一次之后回到上面的握手值。</p>
+        </div>
+      </div>
+    </section>
 
     <!-- 工具门面默认全开（后端口径：白名单为空 = 全部工具），这块先不露；
          需要调节全局/逐 agent 清单时把 facadeVisible 改成 true 即可。 -->
@@ -615,10 +809,11 @@ onMounted(load)
     </div>
 
     <div class="acp-agents">
-      <div class="acp-block-head">已安装的 agent
-        <span class="meta" style="font-weight:450">点一行展开设置与认证</span>
-        <span v-if="sweeping.total" class="meta" style="font-weight:450">·
-          后台核对中 {{ sweeping.done }}/{{ sweeping.total }}…</span>
+      <div class="acp-block-head">已安装设备台
+        <span class="meta" style="font-weight:450">{{ cfg.agents.length }} 台外部<span v-if="hasBuiltin"> + 1 台内置</span></span>
+        <button class="btn sm" type="button" style="margin-left:auto" @click="addAgent"
+                title="手动写启动命令与参数；官方目录在下方「可安装目录」里">+ 添加 agent</button>
+        <span v-if="sweeping.total" class="meta" style="font-weight:450">后台核对中 {{ sweeping.done }}/{{ sweeping.total }}…</span>
       </div>
       <p v-if="hasBuiltin" class="meta acp-builtin-hint">
         工作区的「新建会话」里还多一台 <b>friday（内置）</b>：一轮对话直接交给内置大脑，
@@ -627,20 +822,40 @@ onMounted(load)
       <div v-for="(a, i) in cfg.agents" :key="i" class="acp-agent"
            :class="{ 'acp-agent-focus': focusAgentName === a.name }"
            :data-agent-name="a.name">
-        <button class="acp-agent-row" type="button"
-                :aria-expanded="a.open ? 'true' : 'false'" :aria-controls="`acp-agent-body-${i}`"
-                :aria-label="`展开 ${a.name || '未命名 agent'} 的设置`" @click="toggleAgent(a)">
-          <span class="acp-agent-caret" :class="{ open: a.open }" aria-hidden="true">›</span>
-          <b>{{ a.name || '未命名 agent' }}</b>
-          <span v-if="!a.enabled" class="acp-agent-tag">已停用</span>
-          <span v-if="a.version" class="acp-agent-tag">v{{ a.version }}</span>
-          <span v-if="a.facadeTools?.length" class="acp-agent-tag"
-                :title="`可调用 Friday 工具：${a.facadeTools.join('、')}`">Friday 工具 ×{{ a.facadeTools.length }}</span>
-          <span class="meta mono acp-agent-sum" :title="launchText(a)">{{ launchText(a) }}</span>
+        <div class="acp-plate-head">
+          <button class="acp-agent-row acp-plate-id" type="button"
+                  :aria-expanded="a.open ? 'true' : 'false'" :aria-controls="`acp-agent-body-${i}`"
+                  :aria-label="`展开 ${a.name || '未命名 agent'} 的设置`" @click="toggleAgent(a)">
+            <span class="acp-plate-name">{{ a.name || '未命名 agent' }}</span>
+            <span class="acp-plate-src">{{ sourceLabel(a) }}</span>
+            <span v-if="!a.enabled" class="acp-agent-tag">已停用</span>
+            <span class="acp-plate-ver">
+              <template v-if="updatePair(a)">v{{ updatePair(a).from }} <span class="acp-arrow">→</span> <b>v{{ updatePair(a).to }}</b></template>
+              <template v-else-if="a.version">v{{ a.version }}</template>
+              <template v-else>版本未记录</template>
+            </span>
+          </button>
+          <div class="acp-plate-acts">
+            <button v-if="updatePair(a)" class="btn sm primary" type="button"
+                    :disabled="installing === (catalogByAgent[a.name] && catalogByAgent[a.name].id)"
+                    @click="installAgent(catalogByAgent[a.name])">更新</button>
+            <span v-else-if="a.version" class="acp-plate-latest">已是最新</span>
+            <button class="btn sm" type="button" @click="probeAuth(a)">登录</button>
+            <button class="btn sm" type="button" :disabled="a.testing || !a.name" @click="test(a)">{{ a.testing ? '测试中…' : '测试' }}</button>
+            <button class="btn sm" type="button" :aria-expanded="a.open ? 'true' : 'false'"
+                    :aria-controls="`acp-agent-body-${i}`" @click="toggleAgent(a)">⋯</button>
+          </div>
+        </div>
+        <div class="acp-plate-facts">
           <span class="acp-auth-badge" :class="authStateCls(statusOf(a).state)"
                 :title="authOf(a.name).status?.message || '点开详情查看登录态'">{{ statusOf(a).text }}</span>
-        </button>
-        <!-- 展开区：认证 / 测试 / 删除三个操作，加上认证面板与全部字段。
+          <span class="meta">认证检测 {{ detectedAt(a) }}</span>
+          <span class="meta mono">物化 {{ materializedLabel(a) }}</span>
+          <span class="meta">启动 {{ launchLabel(a) }}</span>
+          <span v-if="a.facadeTools?.length" class="acp-agent-tag"
+                :title="`可调用 Friday 工具：${a.facadeTools.join('、')}`">Friday 工具 ×{{ a.facadeTools.length }}</span>
+        </div>
+        <!-- 展开区：认证 / 测试 / 移出清单三个操作，加上认证面板与全部字段。
              点标题行原地开合，不再弹窗（弹窗会遮住其它 agent，也比对不了）。 -->
         <div v-if="a.open" :id="`acp-agent-body-${i}`" class="acp-agent-detail">
           <div class="acp-agent-acts">
@@ -649,7 +864,7 @@ onMounted(load)
               {{ authOf(a.name).loading ? '检测中…' : '认证' }}</button>
             <button class="btn sm" type="button" :disabled="a.testing || !a.name" @click="test(a)">
               {{ a.testing ? '测试中…' : '测试' }}</button>
-            <button class="btn sm danger" type="button" @click="removeAgent(i)">删除</button>
+            <button class="btn sm danger" type="button" @click="askRemove(a)">移出清单</button>
           </div>
         <!-- 认证面板：登录态 + 可选的认证方式（点「认证」展开） -->
         <div v-if="authOf(a.name).open" class="acp-auth">
@@ -744,13 +959,18 @@ onMounted(load)
         </div>
         </div>
       </div>
-      <button class="btn sm" type="button" @click="addAgent">+ 添加 agent</button>
     </div>
 
-    <div class="acp-catalog">
-      <div class="acp-block-head">安装新 agent
-        <button class="btn sm" type="button" style="margin-left:8px"
-                :disabled="refreshing" @click="refreshCatalog">
+    <section class="acp-catalog">
+      <button class="acp-catalog-head" type="button" :aria-expanded="catalogOpen"
+              @click="catalogOpen = !catalogOpen">
+        <span class="acp-catalog-title">可安装目录</span>
+        <span class="meta">官方 registry {{ catalog.length }} 条</span>
+        <span class="acp-catalog-toggle">{{ catalogOpen ? '收起' : '展开' }}</span>
+      </button>
+      <div v-show="catalogOpen" class="acp-catalog-body">
+      <div class="acp-catalog-tools">
+        <button class="btn sm" type="button" :disabled="refreshing" @click="refreshCatalog">
           {{ refreshing ? '刷新中…' : '刷新官方目录' }}</button>
       </div>
       <div class="acp-catalog-grid">
@@ -775,16 +995,43 @@ onMounted(load)
             <button v-else-if="!c.registered" class="btn sm" type="button" @click="appendTemplate(c)">添加到清单</button>
           </div>
           <div v-if="c.installed && c.path" class="meta mono acp-cat-path">{{ c.path }}</div>
+          <div v-if="c.installCmd" class="acp-cat-install mono">安装会执行：{{ c.installCmd }}</div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <div class="acp-save-bar">
+      <span class="msg" :class="msg.cls">{{ msg.text }}</span>
+      <button class="btn primary" type="button" :disabled="busy" @click="save">{{ busy ? '保存中…' : '保存并生效' }}</button>
+    </div>
+    <pre v-if="installOutput" class="acp-install-output" aria-label="安装命令输出">{{ installOutput }}</pre>
+  </div>
+
+  <!-- 移出清单的确认：说清会做什么、不会做什么。包一律留着——删包是另一件事，
+       后端没有那个能力，这里只给可复制的命令。 -->
+  <Teleport to="body">
+    <div v-if="removing" class="dlg-mask" @click.self="removing = null">
+      <div class="dlg dlg-confirm" role="dialog" aria-modal="true" aria-labelledby="acp-rm-title">
+        <div class="dlg-head">
+          <span class="dlg-title" id="acp-rm-title">把 {{ removing.name }} 移出清单？</span>
+          <button class="btn sm" type="button" aria-label="关闭" @click="removing = null">✕</button>
+        </div>
+        <div class="dlg-body">
+          <p>会做：从 config.yaml 移出这台 agent 的条目，并回收它的进程（正在进行的对话会中断，上下文会丢）。</p>
+          <p><b>不会做</b>：不卸载任何 npm 包，也不删除它的物化副本。包仍在磁盘上，需要时按下面的命令自己清：</p>
+          <p v-if="removeCmd(removing)" class="mono acp-rm-cmd">{{ removeCmd(removing) }}</p>
+          <p v-else class="meta">这台不是包管理器装的，没有包可卸。</p>
+        </div>
+        <div class="dlg-foot">
+          <span class="dlg-btns">
+            <button class="btn" type="button" @click="removing = null">取消</button>
+            <button class="btn danger" type="button" @click="doRemove">移出清单</button>
+          </span>
         </div>
       </div>
     </div>
-
-    <div class="row" style="margin-top:12px">
-      <button class="btn primary" type="button" :disabled="busy" @click="save">保存并生效</button>
-    </div>
-    <div class="msg" :class="msg.cls">{{ msg.text }}</div>
-    <pre v-if="installOutput" class="acp-install-output" aria-label="安装命令输出">{{ installOutput }}</pre>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -883,4 +1130,80 @@ onMounted(load)
                        background: var(--bg); color: var(--fg); }
 .acp-auth-vars em { font-style: normal; color: var(--muted-fg); }
 .acp-auth-acts { display: flex; gap: 8px; }
+/* 保障区窄带：先把「清 npm 缓存会不会弄坏 agent」说清，再说清单。 */
+.acp-strip { border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; margin-bottom: 16px; }
+.acp-strip-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.acp-strip-key { font-size: 13px; font-weight: 650; }
+.acp-strip-size { font-size: 13px; font-variant-numeric: tabular-nums; }
+.acp-strip-bar { display: flex; width: 120px; height: 4px; border-radius: 999px; overflow: hidden; background: var(--bg-subtle); }
+.acp-strip-bar .seg { display: block; height: 100%; }
+.acp-strip-bar .seg.npx { background: var(--accent, #2563eb); }
+.acp-strip-bar .seg.cacache { background: var(--muted-fg); opacity: .45; }
+.acp-strip-bar .seg.other { background: var(--border-strong); }
+.acp-strip-ok { font-size: 12px; color: var(--ok); }
+.acp-strip-muted { font-size: 12px; color: var(--muted-fg); }
+.acp-strip-sum { font-size: 12px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.acp-strip-toggle { margin-left: auto; }
+.acp-strip-detail { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+                    display: flex; flex-direction: column; gap: 16px; }
+.acp-strip-sec { display: flex; flex-direction: column; gap: 8px; }
+.acp-comp { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 6px 18px; }
+.acp-comp-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-fg); }
+.acp-comp-row b { margin-left: auto; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.acp-comp-row .sw { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.acp-comp-row .sw.npx { background: var(--accent, #2563eb); }
+.acp-comp-row .sw.cacache { background: var(--muted-fg); opacity: .45; }
+.acp-comp-row .sw.other { background: var(--border-strong); }
+.acp-comp-row .sw.sys { background: transparent; border: 1px dashed var(--border-strong); }
+.acp-clean-cmd { display: inline-block; font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
+                 border: 1px solid var(--border); background: var(--bg); word-break: break-all; }
+.acp-npx-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.acp-npx-card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+                display: flex; flex-direction: column; gap: 6px; }
+.acp-npx-card.tooling { border-color: var(--warn-border, #FDE9B8); }
+.acp-npx-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.acp-npx-hash { font-size: 11.5px; }
+.acp-npx-size { font-size: 11.5px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.acp-npx-owner { font-size: 12px; }
+.acp-npx-card.tooling .acp-npx-owner { color: var(--warn); }
+.acp-npx-pkgs { font-size: 11px; color: var(--faint-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acp-policy { display: flex; flex-direction: column; gap: 10px; }
+
+/* 设备铭牌：身份、版本、认证、物化、启动——一行说完「它是谁、能不能用、在哪」。 */
+.acp-plate-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.acp-plate-id { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+                border: 0; background: none; color: inherit; font: inherit; text-align: left;
+                cursor: pointer; padding: 0; }
+.acp-plate-name { font-weight: 650; font-size: 14px; }
+.acp-plate-src { font-size: 11px; padding: 1px 7px; border-radius: 999px;
+                 background: rgba(127,127,127,.14); color: var(--muted-fg); }
+.acp-plate-ver { font-size: 12px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
+.acp-plate-ver b { color: var(--fg); }
+.acp-arrow { color: var(--faint-fg); padding: 0 2px; }
+.acp-plate-latest { font-size: 11.5px; color: var(--faint-fg); }
+.acp-plate-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.acp-plate-facts { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; }
+.acp-plate-facts .meta { font-size: 11.5px; }
+
+/* 目录折成一行：官方 registry 是次级内容，别跟设备台抢第一屏。 */
+.acp-catalog-head { width: 100%; display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+                    border: 1px solid var(--border); border-radius: 12px; background: none; color: inherit;
+                    font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.acp-catalog-title { font-weight: 650; }
+.acp-catalog-toggle { margin-left: auto; font-size: 12px; color: var(--muted-fg); }
+.acp-catalog-body { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.acp-catalog-tools { display: flex; gap: 8px; }
+.acp-cat-install { font-size: 11px; color: var(--muted-fg); word-break: break-all; }
+
+/* 保存条常驻底部：后端契约是整份配置一次落盘，按钮弱化但一直够得着。 */
+.acp-save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
+                margin-top: 16px; padding: 10px 0; background: var(--bg); border-top: 1px solid var(--border); }
+.acp-save-bar .msg { flex: 1; }
+.acp-rm-cmd { font-size: 11.5px; word-break: break-all; }
+
+@media (max-width: 760px) {
+  .acp-strip-row { gap: 8px; }
+  .acp-strip-toggle { margin-left: 0; }
+  .acp-plate-head { gap: 8px; }
+}
 </style>

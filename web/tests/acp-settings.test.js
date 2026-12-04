@@ -145,7 +145,7 @@ describe('设置 → 智能体', () => {
     expect(wrapper.findAll('.acp-auth-badge').map(b => b.text())).toEqual(['已登录', '已登录'])
   })
 
-  it('列表只露摘要与登录态，点开详情才有字段与三个操作', async () => {
+  it('列表只露短事实与登录态，点开详情才有字段与三个操作', async () => {
     api.mockImplementation(async (method, url) => {
       if (method === 'GET' && url === '/api/acp/config') return { acp: { agents: [{
         name: 'codex', command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'],
@@ -160,14 +160,16 @@ describe('设置 → 智能体', () => {
     expect(row.text()).toContain('codex')
     expect(row.text()).toContain('已停用')
     expect(row.text()).toContain('v2.3.0')
-    expect(row.get('.acp-agent-sum').text()).toBe('npx -y @agentclientprotocol/codex-acp')
+    // 行内不再摊启动命令（那是展开区的字段）：命令摘要信息量最低却占最宽。
+    expect(row.find('.acp-agent-sum').exists()).toBe(false)
+    expect(row.get('.acp-plate-ver').text()).toBe('v2.3.0')
     expect(row.findAll('input')).toHaveLength(0)
     expect(row.find('.pm-acts').exists()).toBe(false)
     // 本地查不出结论时如实说「未检测」，不能显示成「未登录」
     expect(row.get('.acp-auth-badge').text()).toBe('未检测')
 
     const detail = await openDetail('codex')
-    expect(detail.findAll('.acp-agent-acts button').map(b => b.text())).toEqual(['认证', '测试', '删除'])
+    expect(detail.findAll('.acp-agent-acts button').map(b => b.text())).toEqual(['认证', '测试', '移出清单'])
     expect(detail.find('.acp-agent-body').exists()).toBe(true)
     // 工作目录不在详情页上填（每个对话建 thread 时自己选）
     expect(detail.text()).not.toContain('预填工作目录')
