@@ -5,8 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -839,6 +838,7 @@ fn kernel_path() -> PathBuf {
 /// desktop-prefs.json 回填，功能不受影响。
 const PREFERRED_PORT: u16 = 47831;
 
+
 fn desktop_port() -> u16 {
     match std::net::TcpListener::bind(("127.0.0.1", PREFERRED_PORT)) {
         Ok(listener) => {
@@ -1154,147 +1154,47 @@ fn kernel_ready(app: &tauri::AppHandle, addr: String) {
     let _ = app.emit("server-ready", addr);
 }
 
-/// 读数据目录的 kernel.addr（内核就绪后原子落盘的服务地址，见 cmd/robot writeAddrFile）。
-/// 只认本机回环 http 地址——内核监听地址的可信来源是它自己，外壳不接受任意值。
-fn read_kernel_addr(data_dir: &Path) -> Option<String> {
-    let s = std::fs::read_to_string(data_dir.join("kernel.addr")).ok()?;
-    let s = s.trim();
-    (s.starts_with("http://127.0.0.1:") || s.starts_with("http://localhost:")).then(|| s.to_string())
-}
-
-/// 探测内核存活：裸 HTTP/1.0 GET /api/session（公开路由，永远 200）。零依赖，
-/// 与 Go 侧 waitReady 的「GET / 200」同一健康语义。
-fn probe_kernel(addr: &str) -> bool {
-    let Some(rest) = addr.strip_prefix("http://") else {
-        return false;
-    };
-    let Some(sock) = rest
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(500)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let host = sock.ip().to_string();
-    let req = format!("GET /api/session HTTP/1.0\r\nHost: {host}\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) => String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1."),
-        Err(_) => false,
-    }
-}
-
-/// 内核启动入口（服务化后的完整链路）：
-/// 1. 确保常驻服务就绪（未安装→随包内核安装；已装未响应→按需升级并重启）；
-/// 2. 读 kernel.addr 探测已有内核，存活即 attach（不拉起任何进程）；
-/// 3. 服务管理不可用（非 macOS / launchctl 失败）才回退拉起随包 sidecar。
-/// attach 模式不持有 child 句柄，外壳退出不会触碰内核（生命周期归 launchd）。
+/// 内核启动入口：内核由桌面应用托管，生命周期严格短于应用。
+///
+/// 旧版把内核装成 launchd 常驻服务（应用关了它也活着），那时人在外面时
+/// 手机还能连上家里电脑。现在内核只是应用的子进程：应用开启拉起、关闭带走
+/// （stdin 写 /quit + ppid 看门狗双保险），手机连接与内核同生共死——
+/// 与 MiniMax Code 一样：应用没开，手机就连不上。
 fn start_kernel(app: tauri::AppHandle) {
-    let data_dir = app.state::<Kernel>().data_dir();
-    let service_ready = ensure_service(&data_dir);
-    if attach_existing_kernel(&app, &data_dir, service_ready) {
-        return;
-    }
-    eprintln!("[外壳] 服务不可用且无已有内核，回退拉起 sidecar");
+    cleanup_legacy_service(&app.state::<Kernel>().data_dir());
     spawn_kernel(app);
 }
 
-/// 确保内核服务就绪，返回服务管理是否可用（macOS + 操作成功）。
-/// - plist 缺失：用随包内核执行 `service install`（拷贝二进制 + 写 plist + 启动）；
-/// - plist 在、内核活着：什么都不做（随后 attach 接上，绝不重启打扰会话）；
-/// - plist 在、内核没响应：版本比对——一致仅 kickstart，不一致重装（升级二进制）。
-fn ensure_service(data_dir: &Path) -> bool {
+/// 清掉旧版本留下的 launchd 常驻服务。
+///
+/// 常驻不再是产品的运行方式，留着它会有两个内核抢同一份数据目录（会话、
+/// 任务、文件都落同一处）。plist 必须删：只 bootout 的话 RunAtLoad 还在，
+/// 下次登录 launchd 又会把它拉起来。
+fn cleanup_legacy_service(data_dir: &Path) {
     if !cfg!(target_os = "macos") {
-        return false;
+        return;
     }
-    let bin = kernel_path();
-    let dir_arg = data_dir.to_string_lossy().to_string();
-    if !service_plist_path().exists() {
-        eprintln!("[外壳] 内核服务未安装，随包安装中…");
-        return run_kernel_tool(
-            &bin,
-            &["service", "install", "--data-dir", &dir_arg],
-            "安装内核服务",
-        );
+    let plist = service_plist_path();
+    if !plist.exists() {
+        return;
     }
-    // 服务自身要先核对：plist 在、它指向的内核二进制也在、版本与随包一致。
-    // 不核对的话，一份指向已删掉二进制的 plist 会一直躺在那儿——launchd 每次
-    // spawn 都 EX_CONFIG 失败，用户退出 Friday 后内核就没人拉起（表现是
-    // 「只能重启客户端」）。通不过就重装一次（service install 会重新拷贝
-    // 二进制并重写 plist）。
-    let bundled_v = run_capture(&bin, &["--version"]);
-    if !service_is_healthy(data_dir, bundled_v.clone()) {
-        eprintln!("[外壳] 内核服务不完整（plist 或其二进制缺失/版本不符），重装…");
-        return run_kernel_tool(
-            &bin,
-            &["service", "install", "--data-dir", &dir_arg],
-            "重装内核服务",
-        );
-    }
-    if read_kernel_addr(data_dir)
-        .map(|a| probe_kernel(&a))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    eprintln!("[外壳] 内核服务已装但未响应，检查版本并重启…");
-    let installed_v = run_capture(&data_dir.join("bin").join("friday"), &["--version"]);
-    if bundled_v.is_some() && bundled_v == installed_v {
-        return run_kernel_tool(&bin, &["service", "start"], "启动内核服务");
-    }
-    run_kernel_tool(
-        &bin,
-        &["service", "install", "--data-dir", &dir_arg],
-        "升级并重启内核服务",
-    )
+    eprintln!("[外壳] 检测到旧版常驻服务，正在清理（内核改为随应用启停）");
+    let uid = current_uid();
+    let _ = std::process::Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/com.capyflow.friday.kernel")])
+        .output();
+    let _ = std::fs::remove_file(&plist);
+    let _ = std::fs::remove_file(data_dir.join("bin").join("friday"));
 }
 
-/// 服务自身是否健康：plist 在、它指向的内核二进制也在、版本与随包内核一致。
-fn service_is_healthy(data_dir: &Path, bundled_v: Option<String>) -> bool {
-    if !service_plist_path().exists() {
-        return false;
-    }
-    if !service_binary_present(data_dir) {
-        return false;
-    }
-    let installed = data_dir.join("bin").join("friday");
-    match bundled_v {
-        Some(v) => run_capture(&installed, &["--version"]) == Some(v),
-        None => true,
-    }
-}
-
-/// 服务安装的内核二进制是否就位（<数据目录>/bin/friday）。
-fn service_binary_present(data_dir: &Path) -> bool {
-    data_dir.join("bin").join("friday").is_file()
-}
-
-/// attach 尝试：读 kernel.addr → 探测 /api/session。wait=true 时轮询约 20 秒
-///（服务 kickstart 拉起内核需要几秒），成功返回 true 并发出 server-ready。
-fn attach_existing_kernel(app: &tauri::AppHandle, data_dir: &Path, wait: bool) -> bool {
-    let attempts = if wait { 40 } else { 1 };
-    for i in 0..attempts {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        if let Some(addr) = read_kernel_addr(data_dir) {
-            if probe_kernel(&addr) {
-                eprintln!("[外壳] 发现已有内核，attach：{addr}");
-                kernel_ready(app, addr.clone());
-                spawn_liveness_poll(app.clone(), addr);
-                return true;
-            }
-        }
-    }
-    false
+/// 当前用户的 uid：launchctl 的 gui/<uid>/<label> 需要它。
+fn current_uid() -> u32 {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
 }
 
 fn service_plist_path() -> PathBuf {
@@ -1304,88 +1204,6 @@ fn service_plist_path() -> PathBuf {
         .join("LaunchAgents")
         .join("com.capyflow.friday.kernel.plist")
 }
-
-/// 跑一次内核二进制的子命令（服务管理），成功与否只记日志。
-/// 带超时强杀：exec 偶发被 macOS 安全评估卡死时不能拖死外壳启动。
-fn run_kernel_tool(bin: &Path, args: &[&str], what: &str) -> bool {
-    match run_with_timeout(bin, args, 15_000) {
-        Some(out) if out.status.success() => true,
-        Some(out) => {
-            eprintln!(
-                "[外壳] {what}失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            false
-        }
-        None => {
-            eprintln!("[外壳] {what}超时或失败");
-            false
-        }
-    }
-}
-
-fn run_capture(bin: &Path, args: &[&str]) -> Option<String> {
-    let out = run_with_timeout(bin, args, 10_000)?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// 带超时的子进程执行：超时强杀并返回 None（std 无内置 timeout，轮询实现）。
-fn run_with_timeout(bin: &Path, args: &[&str], timeout_ms: u64) -> Option<std::process::Output> {
-    let mut child = std::process::Command::new(bin)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // 正常退出：收管道（进程已退，读不会阻塞）
-                let out = child.wait_with_output().ok()?;
-                return Some(std::process::Output { status, stdout: out.stdout, stderr: out.stderr });
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-/// attach 模式的轻量存活轮询：内核不是本壳的子进程，收不到 Terminated 事件，
-/// 只能定期探测。连续两次失败按内核死亡处理；服务化后 launchd KeepAlive 会在
-/// 秒级拉回内核，偶发一次探测失败不打扰用户。
-fn spawn_liveness_poll(app: tauri::AppHandle, addr: String) {
-    std::thread::spawn(move || {
-        let mut misses = 0u8;
-        loop {
-            std::thread::sleep(Duration::from_secs(10));
-            if app.state::<Kernel>().quitting.load(Ordering::SeqCst) {
-                return;
-            }
-            if probe_kernel(&addr) {
-                misses = 0;
-                continue;
-            }
-            misses += 1;
-            if misses >= 2 {
-                kernel_dead(&app, format!("内核失去响应（{addr}）"));
-                return;
-            }
-        }
-    });
-}
-
 
 /// 内核先死（如配置错误）：主窗口显示错误页并带上死因（自动重启策略后续再加）。
 fn mark_kernel_dead(kernel: &Kernel, reason: &str) -> bool {
