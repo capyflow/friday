@@ -665,7 +665,12 @@ function removeCmd(a) {
 }
 // 移出清单：只从 config.yaml 摘掉条目并回收进程，包一律留着。
 const removing = ref(null)
-function askRemove(a) { removing.value = a }
+const removeDlg = ref(null)
+function askRemove(a) {
+  removing.value = a
+  // 打开后把焦点交给弹窗，Esc 才接得到（与其它确认弹窗一致）。
+  nextTick(() => removeDlg.value?.focus())
+}
 function doRemove() {
   if (!removing.value) return
   const i = cfg.agents.findIndex(x => x.name === removing.value.name)
@@ -1012,22 +1017,29 @@ onMounted(load)
        后端没有那个能力，这里只给可复制的命令。 -->
   <Teleport to="body">
     <div v-if="removing" class="dlg-mask" @click.self="removing = null">
-      <div class="dlg dlg-confirm" role="dialog" aria-modal="true" aria-labelledby="acp-rm-title">
-        <div class="dlg-head">
-          <span class="dlg-title" id="acp-rm-title">把 {{ removing.name }} 移出清单？</span>
-          <button class="btn sm" type="button" aria-label="关闭" @click="removing = null">✕</button>
-        </div>
-        <div class="dlg-body">
-          <p>会做：从 config.yaml 移出这台 agent 的条目，并回收它的进程（正在进行的对话会中断，上下文会丢）。</p>
-          <p><b>不会做</b>：不卸载任何 npm 包，也不删除它的物化副本。包仍在磁盘上，需要时按下面的命令自己清：</p>
-          <p v-if="removeCmd(removing)" class="mono acp-rm-cmd">{{ removeCmd(removing) }}</p>
-          <p v-else class="meta">这台不是包管理器装的，没有包可卸。</p>
-        </div>
-        <div class="dlg-foot">
-          <span class="dlg-btns">
-            <button class="btn" type="button" @click="removing = null">取消</button>
-            <button class="btn danger" type="button" @click="doRemove">移出清单</button>
-          </span>
+      <div ref="removeDlg" class="dlg dlg-confirm" role="dialog" aria-modal="true" tabindex="-1"
+           aria-labelledby="acp-rm-title" @keydown.esc="removing = null">
+        <!-- .dlg 是横向 flex，头/正文/脚靠 .dlg-form 这层竖排起来（与其它弹窗同一套骨架）。 -->
+        <div class="dlg-form">
+          <header class="dlg-head">
+            <h3 class="dlg-title" id="acp-rm-title">把 {{ removing.name || '未命名 agent' }} 移出清单？</h3>
+            <button class="set-close" type="button" aria-label="关闭" @click="removing = null">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                   stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </header>
+          <div class="dlg-body acp-rm-body">
+            <p>会做：从 config.yaml 移出这台 agent 的条目，并回收它的进程（正在进行的对话会中断，上下文会丢）。</p>
+            <p><b>不会做</b>：不卸载任何 npm 包，也不删除它的物化副本。包仍在磁盘上，需要时按下面的命令自己清：</p>
+            <p v-if="removeCmd(removing)" class="mono acp-rm-cmd">{{ removeCmd(removing) }}</p>
+            <p v-else class="meta">这台不是包管理器装的，没有包可卸。</p>
+          </div>
+          <footer class="dlg-foot">
+            <div class="dlg-btns">
+              <button class="btn" type="button" @click="removing = null">取消</button>
+              <button class="btn danger" type="button" @click="doRemove">移出清单</button>
+            </div>
+          </footer>
         </div>
       </div>
     </div>
@@ -1199,7 +1211,11 @@ onMounted(load)
 .acp-save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
                 margin-top: 16px; padding: 10px 0; background: var(--bg); border-top: 1px solid var(--border); }
 .acp-save-bar .msg { flex: 1; }
-.acp-rm-cmd { font-size: 11.5px; word-break: break-all; }
+/* 确认弹窗正文：两段结论之间留气口；手动清包的命令做成一块代码条，别混进正文里。 */
+.acp-rm-body p + p { margin-top: 10px; }
+.acp-rm-cmd { font-size: 11.5px; line-height: 1.6; word-break: break-all; margin-top: 10px;
+              padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+              background: var(--bg-subtle); }
 
 @media (max-width: 760px) {
   .acp-strip-row { gap: 8px; }
