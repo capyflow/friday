@@ -61,6 +61,8 @@ logs/
 # macOS 访达元数据与本地会话工具目录
 .DS_Store
 /.mimosa/
+# MCode 桌面端投递媒体时的运行时缓存（同 .mimosa/.workbuddy 一族）
+.mavis/
 /.workbuddy/
 
 # ACP 探测报文（含用户 skill 全表与本机路径，不入库）
