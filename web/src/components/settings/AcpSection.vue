@@ -1223,9 +1223,15 @@ onMounted(load)
 .acp-catalog-tools { display: flex; gap: 8px; }
 .acp-cat-install { font-size: 11px; color: var(--muted-fg); word-break: break-all; }
 
-/* 保存条常驻底部：后端契约是整份配置一次落盘，按钮弱化但一直够得着。 */
-.acp-save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; gap: 12px;
-                margin-top: 16px; padding: 10px 0; background: var(--bg); border-top: 1px solid var(--border); }
+/* 保存条常驻底部：后端契约是整份配置一次落盘，按钮弱化但一直够得着。
+   底色必须跟设置面板同一块表面：面板是半透明+模糊，条用纯色 --bg 会在上面叠出一条黑带；
+   条自己得是不透明版（--set-surface-solid），否则滚到它下面的那行字会透出来。
+   sticky 的可视矩形是滚动容器的内容盒，容器有下内边距时条会悬在半空、下面露出半行内容，
+   所以把这段内边距补进条自己的下内边距，再用同名变量把 bottom 抵消掉，让它贴齐面板底边。 */
+.acp-save-bar { position: sticky; bottom: calc(-1 * var(--set-scroll-pad-b, 0px)); z-index: 2;
+                display: flex; align-items: center; gap: 12px; margin-top: 16px;
+                padding: 10px 0 calc(10px + var(--set-scroll-pad-b, 0px));
+                background: var(--set-surface-solid); border-top: 1px solid var(--border); }
 .acp-save-bar .msg { flex: 1; }
 /* 确认弹窗正文：两段结论之间留气口；手动清包的命令做成一块代码条，别混进正文里。 */
 .acp-rm-body p + p { margin-top: 10px; }
