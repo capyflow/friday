@@ -40,7 +40,16 @@ const catalog = ref([])
 // 后端会在工作区清单里注入一台内置 friday（不来自 config.yaml）。本页的可编辑清单
 // 不收它，但要说一句——不然「工作区里能选、设置里找不到」看着像漏配。
 const hasBuiltin = ref(false)
-const installing = ref('') // 正在安装的目录条目 id
+// 正在安装/排队的目录条目 id，按点击顺序排。后端安装是全局串行的（acpUpdateMu），
+// 所以只有队首真正在跑，后面的在等锁——UI 要把「更新中」和「排队中」分开说，
+// 否则连点三台只有最后一台有反应，看起来像什么都没发生。
+const pending = ref([])
+function isPending(id) { return !!id && pending.value.includes(id) }
+// 返回空串 = 空闲，调用方据此决定按钮文案。
+function pendingLabel(id, busy) {
+  if (!isPending(id)) return ''
+  return pending.value[0] === id ? busy : '排队中…'
+}
 const installOutput = ref('') // 安装失败时的命令输出（后端 output 字段）
 const msg = reactive({ text: '', cls: '' })
 let timer = null
@@ -192,7 +201,9 @@ function upgradeHint(c) {
 // 安装目录条目：后端装完会自动注册进清单（写回配置并热生效），
 // 这里把返回的 agent 模板同步进本地表单，列表即刻可见。
 async function installAgent(entry) {
-  installing.value = entry.id
+  // 同一台不重复发；目录条目拿不到（目录还没加载完）就直接不做，别静默抛错。
+  if (!entry || isPending(entry.id)) return
+  pending.value = [...pending.value, entry.id]
   installOutput.value = ''
   try {
     const r = await api('POST', '/api/acp/install', { id: entry.id })
@@ -215,11 +226,15 @@ async function installAgent(entry) {
       }
     }
     sweepAuth()
-    show(r.message ? r.message + '：已在清单里，点它那一行展开认证' : '安装完成：点它那一行展开认证', true)
+    // 连点几台时消息会互相覆盖，带上名字才看得出这句说的是哪台。
+    const who = r.agent?.name || entry.id
+    show((r.message ? r.message + '：' : '安装完成：') + who + ' 已在清单里，点它那一行展开认证', true)
   } catch (e) {
     installOutput.value = e.output || ''
-    show('安装失败：' + e.message, false)
-  } finally { installing.value = '' }
+    show(entry.id + ' 安装失败：' + e.message, false)
+  } finally {
+    pending.value = pending.value.filter(id => id !== entry.id)
+  }
 }
 
 // focusAgent 把刚装好的那台 agent 滚到眼前并高亮一下：装完人最该做的事
@@ -842,8 +857,9 @@ onMounted(load)
           </button>
           <div class="acp-plate-acts">
             <button v-if="updatePair(a)" class="btn sm primary" type="button"
-                    :disabled="installing === (catalogByAgent[a.name] && catalogByAgent[a.name].id)"
-                    @click="installAgent(catalogByAgent[a.name])">更新</button>
+                    :disabled="isPending(catalogByAgent[a.name]?.id)"
+                    :aria-busy="isPending(catalogByAgent[a.name]?.id)"
+                    @click="installAgent(catalogByAgent[a.name])">{{ pendingLabel(catalogByAgent[a.name]?.id, '更新中…') || '更新' }}</button>
             <span v-else-if="a.version" class="acp-plate-latest">已是最新</span>
             <button class="btn sm" type="button" @click="probeAuth(a)">登录</button>
             <button class="btn sm" type="button" :disabled="a.testing || !a.name" @click="test(a)">{{ a.testing ? '测试中…' : '测试' }}</button>
@@ -992,11 +1008,11 @@ onMounted(load)
           <div class="acp-cat-acts">
             <button v-if="c.supported === false" class="btn sm" type="button" disabled>不可安装</button>
             <button v-else-if="c.updateAvailable" class="btn sm primary" type="button"
-                    :disabled="installing === c.id" @click="installAgent(c)">
-              {{ installing === c.id ? '升级中…' : '一键升级' }}</button>
+                    :disabled="isPending(c.id)" @click="installAgent(c)">
+              {{ pendingLabel(c.id, '升级中…') || '一键升级' }}</button>
             <button v-else-if="!c.installed" class="btn sm primary" type="button"
-                    :disabled="installing === c.id" @click="installAgent(c)">
-              {{ installing === c.id ? '安装中…（最长 5 分钟）' : '一键安装' }}</button>
+                    :disabled="isPending(c.id)" @click="installAgent(c)">
+              {{ pendingLabel(c.id, '安装中…（最长 5 分钟）') || '一键安装' }}</button>
             <button v-else-if="!c.registered" class="btn sm" type="button" @click="appendTemplate(c)">添加到清单</button>
           </div>
           <div v-if="c.installed && c.path" class="meta mono acp-cat-path">{{ c.path }}</div>

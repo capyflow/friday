@@ -544,3 +544,68 @@ describe.skip('设置 → 智能体 → 工具门面', () => {
     return api.mock.calls.find(([method, url]) => method === 'POST' && url === '/api/acp/config')[2]
   }
 })
+
+describe('更新中的反馈', () => {
+  // 场景（2026-12-04 实测）：连点几台「更新」，只有最后一台变灰、文案还是「更新」，
+  // 看着像什么都没发生。后端安装是全局串行的（acpUpdateMu），所以队首才是「更新中…」，
+  // 排在后面的在等锁，要说成「排队中…」。
+  it('连点两台：队首更新中、后面排队中且都禁用；队首完成后轮到下一台', async () => {
+    const gates = {}
+    api.mockImplementation(async (method, url, body) => {
+      if (method === 'GET' && url === '/api/acp/config') return { acp: { enabled: true, agents: [
+        { name: 'codex', command: 'npx', args: [], version: '1.0.0', enabled: true },
+        { name: 'opencode', command: 'opencode', args: [], version: '2.0.0', enabled: true },
+      ] } }
+      if (method === 'GET' && url === '/api/acp/catalog') return { catalog: [
+        { id: 'codex', name: 'Codex', installed: true, registered: true, latestVersion: '1.1.0',
+          template: { name: 'codex', command: 'npx', args: [] } },
+        { id: 'opencode', name: 'opencode', installed: true, registered: true, latestVersion: '2.1.0',
+          template: { name: 'opencode', command: 'opencode', args: [] } },
+      ] }
+      // 安装请求挂住，由测试决定何时放行——这样才看得到「进行中」的中间态。
+      if (method === 'POST' && url === '/api/acp/install') {
+        return new Promise(resolve => { gates[body.id] = resolve })
+      }
+      return { message: 'ok' }
+    })
+    await show()
+    const btn = (name) => {
+      const row = wrapper.findAll('.acp-agent').find(r => r.text().includes(name))
+      return row.findAll('.acp-plate-acts button')
+        .find(b => ['更新', '更新中…', '排队中…'].includes(b.text()))
+    }
+    expect(btn('codex').text()).toBe('更新')
+    expect(btn('opencode').text()).toBe('更新')
+
+    await btn('codex').trigger('click')
+    await flushPromises()
+    expect(btn('codex').text()).toBe('更新中…')
+    expect(btn('codex').attributes('disabled')).toBeDefined()
+
+    await btn('opencode').trigger('click')
+    await flushPromises()
+    expect(btn('codex').text()).toBe('更新中…')
+    expect(btn('opencode').text()).toBe('排队中…')
+    expect(btn('opencode').attributes('disabled')).toBeDefined()
+
+    // 同一台再点一次不重复发请求
+    await btn('opencode').trigger('click')
+    await flushPromises()
+    const installs = api.mock.calls.filter(([m, u]) => m === 'POST' && u === '/api/acp/install')
+    expect(installs).toHaveLength(2)
+
+    // 队首放行：版本到位、按钮换成「已是最新」，下一台成为队首
+    gates.codex({ agent: { name: 'codex', command: 'npx', args: [], version: '1.1.0' }, message: '已升级' })
+    await flushPromises()
+    await flushPromises()
+    expect(btn('opencode').text()).toBe('更新中…')
+    expect(wrapper.text()).toContain('已是最新')
+
+    gates.opencode({ agent: { name: 'opencode', command: 'opencode', args: [], version: '2.1.0' }, message: '已升级' })
+    await flushPromises()
+    await flushPromises()
+    const texts = wrapper.findAll('.acp-plate-acts button').map(b => b.text())
+    expect(texts).not.toContain('更新中…')
+    expect(texts).not.toContain('排队中…')
+  })
+})
