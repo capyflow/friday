@@ -964,3 +964,32 @@ describe('模型快捷切换', () => {
     expect(toast).toHaveBeenCalledWith('当前模型不支持图片输入', true)
   })
 })
+
+// ---------- 主会话的订阅游标 ----------
+// 历史里已有的内容，事件流不用再补一遍；而历史之后、订阅之前发生的事（另一端正在跑
+// 的那一轮）必须由服务端重放补齐——所以游标取「历史覆盖到的事件序号」。
+describe('主会话的订阅游标', () => {
+  it('拉完历史再订阅：游标用历史覆盖到的事件序号', async () => {
+    api.mockImplementation(async (method, url) => {
+      if (String(url).startsWith('/api/chat/history')) return { messages: [], seq: 42 }
+      return { messages: [], message: '已清除' }
+    })
+    await mountChat()
+    expect(es().url).toContain('since=42')
+  })
+
+  it('resync 后重拉历史并按新游标重订', async () => {
+    api.mockImplementation(async (method, url) => {
+      if (String(url).startsWith('/api/chat/history')) return { messages: [], seq: 7 }
+      return { messages: [], message: '已清除' }
+    })
+    await mountChat()
+    const before = globalThis.__esAll().length
+    es().push({ type: 'resync', seq: 99 })
+    await flushPromises()
+    await flushPromises()
+    await flushPromises()
+    expect(globalThis.__esAll().length).toBeGreaterThan(before)
+    expect(globalThis.__esLast().url).toContain('since=7')
+  })
+})

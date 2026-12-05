@@ -224,3 +224,69 @@ func TestE2EInflightSurvivesKill(t *testing.T) {
 		t.Fatal("还原的内容没有落进投影")
 	}
 }
+
+// TestGetWithInflightShowsPendingQuestion 另一端正在跑的那一轮：详情视图要带上这一轮
+// 的提问——投影要轮末才落盘，事件流在 since=0 订阅时又会跳过缓冲里的旧事件，两头
+// 都空的话，客户端在轮次进行中打开会话就只看得见回答、看不见提问。
+func TestGetWithInflightShowsPendingQuestion(t *testing.T) {
+	m := newTestManager(t, nil, nil, &fakeAgent{})
+	th := mustThread(t, m)
+
+	// 没有在途轮次：视图就是投影本身。
+	if got, ok := m.GetWithInflight(th.ID); !ok || len(got.Messages) != 0 {
+		t.Fatalf("没有在途轮次时不该凭空多出消息: ok=%v %+v", ok, got.Messages)
+	}
+
+	m.writeInflight(m.threads[th.ID], "turn-1", "手机端问的这句", []string{"a.png"})
+	got, ok := m.GetWithInflight(th.ID)
+	if !ok {
+		t.Fatal("thread 丢失")
+	}
+	if len(got.Messages) != 1 {
+		t.Fatalf("在途提问没补进视图: %+v", got.Messages)
+	}
+	last := got.Messages[0]
+	if last.Role != "user" || last.Text != "手机端问的这句" || last.Images != 1 || len(last.Files) != 1 {
+		t.Fatalf("补进去的提问不对: %+v", last)
+	}
+	// 只改视图副本：投影本身不能动（轮末还要按既有语义落盘）。
+	if raw, _ := m.Get(th.ID); len(raw.Messages) != 0 {
+		t.Fatalf("投影不该被视图改动: %+v", raw.Messages)
+	}
+}
+
+// TestGetWithInflightSkipsLandedTurn 轮末已落盘、只是现场没清掉：不补第二遍，
+// 否则同一句问两遍。
+func TestGetWithInflightSkipsLandedTurn(t *testing.T) {
+	f := &fakeAgent{promptScript: defaultScript}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	if _, err := m.Send(context.Background(), th.ID, "打个招呼", nil, (&collector{}).hooks()); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	// 模拟「清现场失败」：把这一轮的现场补回去，开始时刻取零值（早于落盘那条的时间）。
+	m.inflight.put(inflightRecord{ThreadID: th.ID, TurnID: "turn-1", Question: "打个招呼"})
+
+	got, _ := m.GetWithInflight(th.ID)
+	if len(got.Messages) != 2 {
+		t.Fatalf("已落盘的轮次被重复补了一遍: %+v", got.Messages)
+	}
+}
+
+// TestGetWithInflightKeepsRepeatedQuestion 同一句话以前问过、现在又在跑：仍要补上，
+// 不能因为历史里有同名的提问就当成「已经有了」。
+func TestGetWithInflightKeepsRepeatedQuestion(t *testing.T) {
+	f := &fakeAgent{promptScript: defaultScript}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	if _, err := m.Send(context.Background(), th.ID, "继续", nil, (&collector{}).hooks()); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	// 又一轮正在进行中，问的还是那句「继续」。
+	m.writeInflight(m.threads[th.ID], "turn-2", "继续", nil)
+
+	got, _ := m.GetWithInflight(th.ID)
+	if len(got.Messages) != 3 || got.Messages[2].Role != "user" || got.Messages[2].Text != "继续" {
+		t.Fatalf("在途的重复提问没补上: %+v", got.Messages)
+	}
+}

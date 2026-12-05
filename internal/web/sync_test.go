@@ -88,6 +88,40 @@ func TestTurnBroadcastsEvents(t *testing.T) {
 	}
 }
 
+// TestHistoryCoveredSeqTracksTurn 历史覆盖序号：每轮收尾时会话池已落盘（问与答都在
+// 历史里），此刻之前广播出去的事件都已被历史覆盖。客户端按它续订——历史之后、订阅
+// 之前发生的事件（另一端正在跑的那一轮）由服务端重放补齐。
+func TestHistoryCoveredSeqTracksTurn(t *testing.T) {
+	bus := eventbus.New(0, 0)
+	c := newSyncChat(t, bus)
+	sub, _, _ := bus.Subscribe("web", 0)
+	defer sub.Close()
+
+	go c.runTurn("web", &queuedTurn{id: "t1", question: "你好", enqueuedAt: time.Now()})
+
+	var endSeq, prevSeq int64
+	deadline := time.After(5 * time.Second)
+	for endSeq == 0 {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == eventbus.TypeTurnEnd {
+				endSeq = ev.Seq
+			} else {
+				prevSeq = ev.Seq
+			}
+		case <-deadline:
+			t.Fatal("没等到 turn.end")
+		}
+	}
+	got := c.CoveredSeq("web")
+	if got != prevSeq {
+		t.Fatalf("历史覆盖序号应等于轮末事件前一条的序号：want %d got %d（轮末事件 %d）", prevSeq, got, endSeq)
+	}
+	if got >= endSeq {
+		t.Fatalf("历史覆盖序号不该盖到轮末事件：%d >= %d", got, endSeq)
+	}
+}
+
 // TestConcurrentTurnQueues 第二轮撞上第一轮时要排队，不是静默阻塞。
 func TestConcurrentTurnQueues(t *testing.T) {
 	bus := eventbus.New(0, 0)

@@ -40,6 +40,7 @@ const fileInput = ref(null)
 let controller = null
 let loadGen = 0
 let unsub = null            // 事件订阅句柄
+const sinceSeq = ref(0)     // 投影覆盖到的事件序号：订阅从它之后开始（见 load）
 let myTurnId = ''           // 本端最近一次提交的 turnId：停止时按它精确操作
 const device = deviceLabel() // 设备标签：另一端看到消息时标「来自手机端」
 
@@ -64,6 +65,9 @@ async function load() {
     if (props.kind === 'main') {
       const r = await api('GET', '/api/chat/history?session=web')
       if (gen !== loadGen) return
+      // 历史覆盖到的事件序号：订阅从它之后开始，历史之后、订阅之前发生的事件
+      // 由服务端重放补齐。
+      sinceSeq.value = r.seq || 0
       messages.value = (r.messages || []).map(m => ({
         role: m.role === 'user' ? 'user' : 'bot',
         text: m.text || '', blocks: histBlocks(m), turn: m.turn || null,
@@ -72,6 +76,9 @@ async function load() {
     } else {
       const r = await api('GET', '/api/acp/threads/' + props.thread.id)
       if (gen !== loadGen) return
+      // 投影覆盖到的事件序号：订阅从它之后开始，投影之后、订阅之前发生的事件由
+      // 服务端重放补齐（另一端正在跑的那一轮的提问与已产出的回答才不会丢）。
+      sinceSeq.value = r.seq || 0
       const th = r.thread || {}
       messages.value = (th.messages || []).map(e => {
         if (e.role === 'note') return { role: 'note', text: e.text || '' }
@@ -101,8 +108,7 @@ function atBottom() {
 function noteStick() { stickOnKb = atBottom() }
 
 onMounted(() => {
-  load()
-  startEvents()
+  reload()
   stopKeep = createFootScrollKeep(() => scroller.value, () => footEl.value)
   stopKb = onKeyboard(open => {
     if (!open || !stickOnKb) return
@@ -116,8 +122,7 @@ onBeforeUnmount(() => {
   if (stopKb) { stopKb(); stopKb = null }
 })
 watch(() => props.kind === 'thread' && props.thread && props.thread.id, () => {
-  load()
-  startEvents()
+  reload()
 })
 
 /* ---------- 事件订阅（双端同步的核心） ---------- */
@@ -128,11 +133,15 @@ function sessionKey() {
 
 // onEvent 把事件交给共享翻译层：移动端与桌面端同一条渲染路径。
 function onEvent(ev) {
+  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
   applyEvent(ev, {
     messages: messages.value,
     mine: clientId,
     makeBot: () => reactive({ role: 'bot', text: '', streaming: true, paused: false, blocks: [], turn: null, round: 0 }),
     makeUser: (text, images) => reactive({ role: 'user', text, images: images || [] }),
+    // 另一端发起的轮次（重放或实时事件）：本端没提交过，靠 turn.start 把「正在回答」
+    // 补上——否则输入框照常可发、也没有停止按钮。
+    onStart: () => { streaming.value = true },
     onDelta: (bot, delta) => {
       if (bot) bot.rate = feedRate(bot, delta)
       if (typing.value) typing.value = ''
@@ -173,16 +182,31 @@ function onEvent(ev) {
 }
 
 // onResync：缺口过大时全量重拉历史（宁可重拉，也不假装消息连续）。
-function onResync() {
-  load()
+// 拉完还要按新游标重订：光重拉不重订，缺口那一段仍然缺着。
+function onResync(seq) {
+  reload(seq)
 }
 
 // startEvents 订阅当前会话的事件流。切会话时先停旧的再订新的。
-function startEvents() {
+function startEvents(since) {
   if (unsub) { unsub.stop(); unsub = null }
   const key = sessionKey()
   if (!key || key === 'acp:') return
-  unsub = subscribe(key, 0, { onEvent, onResync, onState: () => {} })
+  unsub = subscribe(key, since != null ? since : sinceSeq.value, { onEvent, onResync, onState: () => {} })
+}
+
+// resyncFloor 记连续 resync 时用过的游标：缓冲过期、服务端补不了的那几段只能
+// 跳过——否则重拉、重订会一直循环。
+let resyncFloor = 0
+
+// reload 先拉投影再订阅：订阅之前的空窗由服务端按投影序号重放补齐，
+// 反过来先订阅（since=0 只要新事件）就会把那一段整段跳过。
+// resyncSeq 非空是 resync 触发的重订。
+async function reload(resyncSeq) {
+  await load()
+  const from = sinceSeq.value > resyncFloor ? sinceSeq.value : (resyncSeq || 0)
+  resyncFloor = from
+  startEvents(from)
 }
 
 /* ---------- 图片附件：与桌面端同一条上传链路（png/jpeg/webp，单张 ≤5MB） ---------- */

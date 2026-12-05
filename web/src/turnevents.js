@@ -22,6 +22,23 @@ function botFor(ctx, turnId) {
   return bot
 }
 
+// botFind 只找不造。收尾类事件（paused / turn.end / turn.error）用它：客户端按
+// 「投影覆盖到的序号」续订时，上一轮的收尾事件会被重放一次，而那一轮的内容已经在
+// 投影里（本地气泡不带 turnId），凭空造一条只会多出一个空回答——所以找不到气泡时
+// 不造，但回调照常走（状态归位、队列放行都靠它）。
+function botFind(ctx, turnId) {
+  if (!turnId) return null
+  return ctx.messages.find(m => m.role === 'bot' && m.turnId === turnId) || null
+}
+
+// lastUser 取最后一条用户气泡（没有就 null）。
+function lastUser(ctx) {
+  for (let i = ctx.messages.length - 1; i >= 0; i--) {
+    if (ctx.messages[i].role === 'user') return ctx.messages[i]
+  }
+  return null
+}
+
 // userFor 找到某条用户消息气泡：优先按 turnId 归属（继续对话的「问题」不带
 // turnId 时退化为按文本匹配）。
 function userFor(ctx, turnId, text) {
@@ -53,6 +70,16 @@ export function applyEvent(ev, ctx) {
   if (type === 'user.message') {
     // 自己发的消息已经有乐观气泡了，广播来的同一条不再显示一遍。
     if (ev.clientId && ev.clientId === ctx.mine) return
+    // 投影里已经带着这一轮的提问（服务端把在途提问补进了视图）时不再添一条，
+    // 只把来源标上。只认「没有 turnId 的最后一条用户气泡」——投影来的气泡不带
+    // turnId，事件来的带；这样同一句话连着问两次也不会被前一条吞掉。
+    const tail = lastUser(ctx)
+    if (tail && !tail.turnId && tail.text === (ev.text || '')) {
+      tail.remote = true
+      tail.device = ev.device || tail.device || ''
+      if (ctx.onRemoteUser) ctx.onRemoteUser(tail)
+      return
+    }
     // images 两种形态：ACP 侧给的是图片数量，主会话给的是附件 id 数组。
     // 这里统一成数组，makeUser 自己按需要取用。
     const imgs = Array.isArray(ev.images) ? ev.images : []
@@ -124,27 +151,37 @@ export function applyEvent(ev, ctx) {
   }
 
   if (type === 'paused') {
-    const bot = botFor(ctx, ev.turnId)
-    bot.paused = true
-    bot.streaming = false
-    bot.partial = ev.partial || bot.text
-    closeRunningTools(bot)
-    if (ctx.onPaused) ctx.onPaused({ partial: bot.partial, bot })
+    const bot = botFind(ctx, ev.turnId)
+    if (bot) {
+      bot.paused = true
+      bot.streaming = false
+      bot.partial = ev.partial || bot.text
+      closeRunningTools(bot)
+    }
+    // 没有气泡也照常回调：这一轮的内容可能已经在投影里，但「停在哪儿」仍要通知上层。
+    if (ctx.onPaused) ctx.onPaused({ partial: ev.partial || (bot ? bot.text : ''), bot })
     return
   }
 
   if (type === 'turn.end') {
-    const bot = botFor(ctx, ev.turnId)
-    bot.streaming = false
-    bot.paused = false
-    if (ev.turn) bot.turn = ev.turn
-    closeRunningTools(bot)
+    const bot = botFind(ctx, ev.turnId)
+    if (bot) {
+      bot.streaming = false
+      bot.paused = false
+      if (ev.turn) bot.turn = ev.turn
+      closeRunningTools(bot)
+    }
+    // 回调照常走：队列放行、「生成中」归位都靠它，不能因为没有气泡就不通知。
     if (ctx.onEnd) ctx.onEnd(bot, ev)
     return
   }
 
   if (type === 'turn.error') {
-    const bot = botFor(ctx, ev.turnId)
+    // 与 turn.end 不同：找不到气泡就直接放弃，不回调。失败的那一轮若已落进投影，
+    // 投影里本来就带着「本轮失败」的说明，再让页面补一条错误气泡只会重复；
+    // 而真丢了事件的场景由 events.js 的缺口检测触发 resync 全量重拉来兜。
+    const bot = botFind(ctx, ev.turnId)
+    if (!bot) return
     bot.streaming = false
     closeRunningTools(bot)
     if (ctx.onError) ctx.onError(ev.error || '这一轮回复失败了', bot)

@@ -72,6 +72,10 @@ type Chat struct {
 	// 有新请求再起一个——不能每个会话常驻一个 goroutine。
 	dispatching map[string]bool
 	paused      map[string]*PausedTurn // 会话 key → 被暂停的问答（落盘，刷新/重启后仍可继续）
+	// coveredSeq 记每条会话的「历史覆盖到的事件序号」：会话池在每轮收尾时落盘，
+	// 落盘那一刻之前广播出去的事件都已在历史里。客户端按它续订——历史之后、
+	// 订阅之前发生的事件（另一端正在跑的那一轮）由服务端重放补齐。
+	coveredSeq map[string]int64
 }
 
 // EnablePlans 打开计划模式（规划轮 + 步骤执行器）。
@@ -111,6 +115,7 @@ func New(brain *agent.Brain, uploadsDir, pausedFile string) *Chat {
 		queues:      map[string]*turnQueue{},
 		dispatching: map[string]bool{},
 		paused:      map[string]*PausedTurn{},
+		coveredSeq:  map[string]int64{},
 	}
 	c.sweepUploads()
 	c.loadPaused()
@@ -474,6 +479,23 @@ func (c *Chat) publish(key, typ, turnID string, origin eventbus.Origin, data map
 	bus.Publish(key, typ, turnID, origin, data)
 }
 
+// CoveredSeq 返回这条会话的历史覆盖到的事件序号（还没跑过轮次就是 0）。
+//
+// 客户端打开会话时用它当订阅游标：历史里的内容已经覆盖到这一条，订阅从下一条开始
+// 收——历史之后、订阅之前发生的事件（另一端正在跑的那一轮）会被重放补齐。
+func (c *Chat) CoveredSeq(key string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.coveredSeq[key]
+}
+
+// setCoveredSeq 记下「历史覆盖到的事件序号」（每轮收尾时调用）。
+func (c *Chat) setCoveredSeq(key string, seq int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.coveredSeq[key] = seq
+}
+
 // currentSeq 返回这条会话最近广播出去的事件序号（提交响应带回给前端当订阅游标）。
 func (c *Chat) currentSeq(key string) int64 {
 	c.mu.Lock()
@@ -516,6 +538,10 @@ func (r *resultSink) Plan() *plan.Plan {
 func (c *Chat) runTurn(key string, t *queuedTurn) {
 	question := t.question
 	origin := t.origin
+
+	// 本轮开始前的最后一个事件序号：这轮万一失败、提问被会话池回滚了，
+	// 历史里未必有那条提问——游标退回这里，宁可多补发一轮事件也不能让提问消失。
+	base := c.currentSeq(key)
 
 	// 提问本身先广播：另一端得看到「手机端刚问了什么」，否则那边只会莫名其妙
 	// 多出一段回答。
@@ -606,6 +632,10 @@ func (c *Chat) runTurn(key string, t *queuedTurn) {
 	cancel() // 对话已结束（完成或中止）：停掉事件泵再等它退出，避免正常路径死锁
 	<-pumpDone
 
+	// 历史覆盖到的事件序号：会话池在 ask 收尾时落盘（这一轮的问与答都已进池），
+	// 此刻之前广播出去的事件都已在历史里；轮末收尾事件在落盘之后才广播，不算在内。
+	c.setCoveredSeq(key, c.currentSeq(key))
+
 	if err != nil {
 		c.mu.Lock()
 		pausing := run.pausing
@@ -623,6 +653,10 @@ func (c *Chat) runTurn(key string, t *queuedTurn) {
 			})
 			return
 		}
+		// 失败这一轮：会话池可能把提问回滚了（多模态失败会回滚），历史里未必有
+		// 那条提问。游标退回本轮开始前——宁可多补发这一轮的事件（提问那条会被去重），
+		// 也不能让提问凭空消失。
+		c.setCoveredSeq(key, base)
 		c.publish(key, eventbus.TypeTurnError, t.id, origin, map[string]any{
 			"error": chatErrorMessage(err),
 		})

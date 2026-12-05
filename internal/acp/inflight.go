@@ -255,6 +255,41 @@ func (m *Manager) restoreInflight() {
 	}
 }
 
+// GetWithInflight 返回单个 thread 的副本；这条会话有「正在跑的那一轮」时，把那一轮
+// 的提问补进 messages（回答要等轮末才落投影，这里只补问）。
+//
+// 为什么需要：另一端发起的轮次，客户端只有两处能得知「问了什么」——事件流的
+// user.message，或投影里的 user 条目。两处都有空窗：事件流在 since=0 订阅时会跳过
+// 缓冲里的旧事件（客户端在轮次进行中打开会话就正好错过），投影要轮末才落盘。
+// 空窗里打开会话，看到的就是「只有回答、没有提问」。在途现场里记着这一轮的提问
+// （见 writeInflight），把它补进视图就补上了这个空窗。
+//
+// 只改这份副本，不动投影：投影的写入时机与内容是既有语义，不能为视图让路。
+func (m *Manager) GetWithInflight(id string) (Thread, bool) {
+	th, ok := m.Get(id)
+	if !ok {
+		return Thread{}, false
+	}
+	rec, ok := m.inflight.read()[id]
+	if !ok || (rec.Question == "" && len(rec.Files) == 0) {
+		return th, true
+	}
+	// 投影里已经有这一轮的提问（轮末落盘了、只是现场还没清掉）：不补，免得同一句问两遍。
+	// 判据是「时间不早于这一轮开始」——落盘那条的时间是轮末，晚于现场记的开始时刻；
+	// 而同一句话以前也问过的话，旧那条的时间更早，不会被误判成「已经有了」。
+	for i := len(th.Messages) - 1; i >= 0; i-- {
+		e := th.Messages[i]
+		if e.Role == "user" && e.Text == rec.Question && !e.At.Before(rec.StartedAt) {
+			return th, true
+		}
+	}
+	th.Messages = append(th.Messages, Entry{
+		Role: "user", Text: rec.Question, At: rec.StartedAt,
+		Images: len(rec.Files), Files: rec.Files,
+	})
+	return th, true
+}
+
 // hasInflightTurnLocked 判断这一轮的内容是不是已经在主投影里了。
 // 调用方须持 m.mu。
 func (m *Manager) hasInflightTurnLocked(th *Thread, rec inflightRecord) bool {

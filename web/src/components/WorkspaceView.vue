@@ -615,10 +615,10 @@ function applyThreadMessages(st, list) {
 // 正在跑的一轮不盖——那一轮的内容只在本机缓冲里，服务端投影要等轮末才落。
 async function loadThreadMessages(tid) {
   const st = states[tid]
-  if (!st) return
+  if (!st) return 0
   try {
     const r = await api('GET', '/api/acp/threads/' + tid)
-    if (states[tid] !== st) return
+    if (states[tid] !== st) return 0
     // 同样以服务端为准：只有「本地说在跑、服务端也说在跑」才保留本机缓冲。
     const serverRunning = r.thread.state === 'running' || r.thread.state === 'queued'
     if (!(st.phase === 'streaming' && serverRunning)) {
@@ -631,10 +631,29 @@ async function loadThreadMessages(tid) {
       }
     }
     syncCtx(tid, r.thread.contextUsed, r.thread.contextSize)
+    return r.seq || 0 // 投影覆盖到的事件序号：重订时按它续
   } catch (e) {
     // 重拉失败不打断对话：事件流仍会继续推，缺口那几条用户可能看不到，
     // 但对话本身不受影响。
+    return 0
   }
+}
+
+// resyncFloor 记连续 resync 时用过的游标：缓冲过期、服务端补不了的那几段只能
+// 跳过——否则重拉、重订会一直循环。
+const resyncFloor = new Map()
+
+// reloadThread 重拉这条会话的投影，再按新游标重订它的订阅。
+// 光重拉不重订不行：缺口那一段仍然缺着，事件流还停在旧游标上。
+async function reloadThread(tid, serverSeq) {
+  const projSeq = await loadThreadMessages(tid)
+  const floor = resyncFloor.get(tid) || 0
+  // 游标取「投影覆盖到的序号」与服务端当前序号里较大的那个：投影之后的事件要重放
+  // 补齐；缓冲已过期、服务端补不了的那段（序号更早）只能跳过。
+  const from = projSeq > floor ? projSeq : (serverSeq || 0)
+  resyncFloor.set(tid, from)
+  unsubscribeThread(tid, true)
+  subscribeThread(tid, from)
 }
 
 /* 切换会话：换"显示哪一份缓冲"，不打断任何会话正在跑的一轮。 */
@@ -652,8 +671,11 @@ async function select(id) {
   popOpen.value = false
   sessionFor.value = '' // 进了会话就收起"新建会话"表单
   const st = stateOf(id)
-  // 打开即订阅该会话的事件流：手机端问的东西，这里要能实时看见。
-  subscribeThread(id)
+  // 先对齐服务端投影，再按「投影覆盖到的序号」订阅：投影之后、订阅之前发生的事件
+  // 由服务端从那条序号往后重放——另一端正在跑的那一轮（提问、turn.start、已产出的
+  // 增量）因此一条不丢，本端也能立刻显示「生成中」与停止按钮。反过来先订阅（since=0
+  // 只要新事件）的话，那一段正好落在空窗里：只剩回答、看不见提问。
+  let since = threadSeqs.get(id) || 0
   // 每次打开都对齐一次服务端投影：切走时会退订，那一轮若在别处收尾（用户停止、
   // 连接中断、另一端点跑完），收尾事件收不到，本地就会永远停在「正在回答」，
   // 中断原因（服务端写进投影的 note）也永远看不到。
@@ -673,6 +695,9 @@ async function select(id) {
           dropTyping(st)
         }
       }
+      // 投影覆盖到的事件序号：订阅从它之后开始（本机缓冲刚被投影盖过，
+      // 投影之后的事件必须重放，所以这里不做「取较大值」）。
+      if (r.seq) since = r.seq
       syncCtx(id, r.thread.contextUsed, r.thread.contextSize)
       if (r.session) st.session = r.session
     } catch (e) {
@@ -687,6 +712,10 @@ async function select(id) {
       if (states[id]) st.fetching = false
     }
   }
+  // 投影拉到了才订阅：拉不到（上面 catch 已 return）就不订，免得拿一份空缓冲接事件。
+  // 等回包期间用户可能已经切走：那就更不能订——切走的那次 select 已经把旧订阅退掉了，
+  // 这里再订一条就没人退它，白占一条连接。
+  if (currentId.value === id) subscribeThread(id, since)
   // 选中即拉清单（Zed 同款）：没会话的顺带建会话，冷启动可能数秒。
   // 该会话自己那一轮还在跑时不发——服务端按会话串行，options 请求会一直卡到轮末。
   if (st.phase !== 'streaming' && !st.capsLoading) {
@@ -1253,18 +1282,22 @@ function onThreadEvent(tid, ev) {
 }
 
 // subscribeThread 订阅某会话的事件流。已订阅则不重复订阅。
-function subscribeThread(tid) {
+//
+// since 省略时用这条会话最后收到的 seq；打开会话时由 select 传「投影覆盖到的序号」——
+// 传 0 等于「只要新事件」，服务端会跳过缓冲里的旧事件，另一端正在跑的那一轮
+// （提问、turn.start、已产出的增量）就整段丢了。
+function subscribeThread(tid, since) {
   if (!tid || threadSubs.has(tid)) return
   const key = threadEventKey(tid)
-  // since 带上这条会话最后收到的 seq：服务端从那儿往后补发。
-  // 传 0 会让服务端从头重放，同一段回答被追加第二遍。
-  threadSubs.set(tid, subscribe(key, threadSeqs.get(tid) || 0, {
+  const from = since != null ? since : (threadSeqs.get(tid) || 0)
+  if (from) threadSeqs.set(tid, from)
+  threadSubs.set(tid, subscribe(key, from, {
     onEvent: ev => {
-      if (ev && ev.seq) threadSeqs.set(tid, ev.seq)
+      if (ev && ev.seq) { threadSeqs.set(tid, ev.seq); resyncFloor.delete(tid) }
       onThreadEvent(tid, ev)
     },
-    // 缺口过大：全量重拉这个会话的历史（投影在服务端，以它为准）。
-    onResync: () => loadThreadMessages(tid),
+    // 缺口过大：全量重拉这个会话的历史（投影在服务端，以它为准），再按新游标重订。
+    onResync: (seq) => reloadThread(tid, seq),
     onState: () => {},
   }))
 }

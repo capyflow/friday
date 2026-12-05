@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,20 @@ import (
 	"github.com/capyflow/friday/internal/agent"
 	"github.com/capyflow/friday/internal/trace"
 )
+
+// TestChatHistoryReportsCoveredSeq 主会话历史要报「历史覆盖到的事件序号」：
+// 客户端按它续订，历史之后、订阅之前发生的事件（另一端正在跑的那一轮）由服务端
+// 重放补齐。
+func TestChatHistoryReportsCoveredSeq(t *testing.T) {
+	_, handler, token, _ := runtimeTestServer(t)
+	code, body := acpCall(t, handler, token, "GET", "/api/chat/history?session=web", nil)
+	if code != http.StatusOK {
+		t.Fatalf("历史应 200，实际 %d", code)
+	}
+	if _, ok := body["seq"]; !ok {
+		t.Fatalf("历史应带 seq（历史覆盖到的事件序号），实际 %v", body)
+	}
+}
 
 // TestHistoryItemsGroupsTurnBlocks 校验历史回显把一轮问答里的思考、工具调用与
 // 正文聚合成同一条 bot 消息，刷新页面后时间线不丢内容。

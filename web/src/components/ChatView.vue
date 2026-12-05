@@ -170,6 +170,13 @@ watch(welcome, v => {
 /* ---------- 历史 ---------- */
 // histBlocks（历史块 → 时间线块）在 blocks.js 里，主对话与工作区会话共用。
 
+// historySeq 是「历史覆盖到的事件序号」：订阅游标。历史之后、订阅之前发生的
+// 事件（另一端正在跑的那一轮）由服务端从这条序号往后重放，不漏也不重。
+let historySeq = 0
+// resyncFloor 是连续 resync 时用过的游标：服务端补不了的那几段只能跳过，
+// 否则重拉、重订会一直循环。
+let resyncFloor = 0
+
 async function loadHistory() {
   const version = messagesVersion
   let list = []
@@ -178,6 +185,7 @@ async function loadHistory() {
     const r = await api('GET', '/api/chat/history?session=' + MAIN_SESSION)
     list = r.messages || []
     paused = r.paused || null
+    historySeq = r.seq || 0
   } catch (e) { /* 拉取失败按空会话处理 */ }
   if (disposed || version !== messagesVersion) return
   messages.splice(0, messages.length, ...list.map(m => ({
@@ -464,6 +472,7 @@ async function compactCtx() {
 // onEvent 把一条事件交给共享翻译层 turnevents.js 处理：本端与另一端走同一条
 // 渲染路径，两端显示的时间线因此一致。
 function onEvent(ev) {
+  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
   applyEvent(ev, {
     messages,
     mine: clientId,
@@ -512,18 +521,34 @@ function onEvent(ev) {
 
 // onResync：缺口过大或缓冲过期，服务端让前端全量重拉历史。宁可重拉，
 // 也不假装消息是连续的（那样用户会以为 agent 漏答了）。
-function onResync() {
-  loadHistory()
+// 重拉完还要按新游标重订：光重拉不重订，缺口那一段仍然缺着。
+function onResync(seq) {
+  loadHistory().then(() => {
+    // 游标取「历史覆盖到的序号」与服务端当前序号里较大的那个：历史之后的事件要
+    // 重放补齐；缓冲已过期、服务端补不了的那段（序号更早）只能跳过。
+    const from = historySeq > resyncFloor ? historySeq : (seq || 0)
+    resyncFloor = from
+    resubscribe(from)
+  })
 }
 
 // startEvents 订阅主会话事件流。登出/卸载时停掉，避免连接泄漏。
+// 游标用「历史覆盖到的事件序号」：先拉历史再订阅，中间那段由服务端重放补齐。
 function startEvents() {
   if (unsub) return
-  unsub = subscribe(MAIN_SESSION, 0, {
+  unsub = subscribe(MAIN_SESSION, historySeq, {
     onEvent,
     onResync,
     onState: () => {},
   })
+}
+
+// resubscribe 换游标重订：since 写在 EventSource 的 URL 上，换游标就得换一条连接。
+function resubscribe(since) {
+  stopEvents()
+  historySeq = since
+  resyncFloor = since
+  startEvents()
 }
 
 function stopEvents() {
@@ -782,10 +807,10 @@ function onKeydown(e) {
 // bootstrap 起手：这一页恒为主会话，拉它的历史与上下文占用。
 // 切到工作模式不会走到这里——聊天页常驻不卸载，切模式只是把它藏起来，
 // 进行中的那一轮继续在后台收字。
-function bootstrap() {
-  loadHistory()
+async function bootstrap() {
+  await loadHistory()
   loadCtx()
-  return Promise.resolve()
+  startEvents() // 历史拉完再订阅：游标要按「历史覆盖到的事件序号」给
 }
 onMounted(() => {
   stopKeep = createFootScrollKeep(() => scroller.value, () => footEl.value)
@@ -793,8 +818,7 @@ onMounted(() => {
   document.addEventListener('keydown', onKeydown)
   window.addEventListener('friday:perm', onPermSync)
   window.addEventListener('friday:setup-refresh', loadModels) // 设置页保存模型库后 chip 跟上
-  startEvents() // 订阅主会话事件流：双端同步靠它
-  bootstrap()
+  bootstrap() // 拉完历史再订阅主会话事件流：双端同步靠它
   loadPerm()
   loadModels()
 })

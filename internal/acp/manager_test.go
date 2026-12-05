@@ -3867,3 +3867,49 @@ func TestStopTurnRequiresMatchingTurnID(t *testing.T) {
 		t.Fatal("停止后这一轮应收尾")
 	}
 }
+
+// TestProjectionSeqCoversLandedTurn 投影序号：轮末落盘那一刻广播出去的事件都已在投影里，
+// 客户端打开会话时按这个序号续订，正好补上「投影之后、订阅之前」的空窗——另一端正在
+// 跑的那一轮（提问、turn.start、已产出的增量）因此一条不丢。
+func TestProjectionSeqCoversLandedTurn(t *testing.T) {
+	f := &fakeAgent{promptScript: defaultScript}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	bus := eventbus.New(0, 0)
+	m.SetBus(bus)
+	sub, _, _ := bus.Subscribe("acp:"+th.ID, 0)
+	defer sub.Close()
+	col := &eventCollector{}
+	go col.run(sub)
+
+	// 还没落过盘：投影是空的，序号为 0（客户端按 since=0 只收新事件）。
+	if got := m.ProjectionSeq(th.ID); got != 0 {
+		t.Fatalf("没跑过轮次时投影序号应为 0，实际 %d", got)
+	}
+
+	res, err := m.SubmitTurn(context.Background(), th.ID, "打个招呼", nil,
+		eventbus.Origin{ClientID: "c-phone", Device: "手机端"})
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitFor(t, 3*time.Second, "turn.end 广播", func() bool {
+		return containsMethod(col.types(), eventbus.TypeTurnEnd)
+	})
+
+	// 轮末收尾事件是落盘之后才广播的：投影序号应正好停在它前一条。
+	var endSeq, prevSeq int64
+	for _, ev := range col.withTurn(res.TurnID) {
+		if ev.Type == eventbus.TypeTurnEnd || ev.Type == eventbus.TypeTurnError {
+			endSeq = ev.Seq
+			break
+		}
+		prevSeq = ev.Seq
+	}
+	got := m.ProjectionSeq(th.ID)
+	if got != prevSeq {
+		t.Fatalf("投影序号应等于轮末事件前一条的序号：want %d got %d（轮末事件 %d）", prevSeq, got, endSeq)
+	}
+	if got >= endSeq {
+		t.Fatalf("投影序号不该覆盖到轮末事件：%d >= %d", got, endSeq)
+	}
+}

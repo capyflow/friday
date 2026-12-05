@@ -90,6 +90,7 @@ beforeEach(() => {
     workspaces: [copy(wsA)],
     threads: [copy(thread)],
     acp: config,
+    seq: {},    // thread id -> 投影覆盖到的事件序号（客户端按它续订）
     caps: {},   // thread id -> 能力清单
     session: {}, // thread id -> 目录视图
   }
@@ -134,7 +135,7 @@ async function server(method, url, body) {
   if (method === 'GET' && threadMatch) {
     const t = data.threads.find(x => x.id === threadMatch[1])
     if (!t) throw new Error('未找到该对话')
-    return json({ thread: t, session: data.session[t.id] })
+    return json({ thread: t, session: data.session[t.id], seq: (data.seq || {})[t.id] || 0 })
   }
   const optMatch = url.match(/^\/api\/acp\/threads\/([^/]+)\/options$/)
   if (method === 'GET' && optMatch) {
@@ -2008,5 +2009,46 @@ describe('统一工具面板：窄图标条 / 展开 / 分栏拖拽', () => {
     expect(document.body.classList.contains('wt-resizing')).toBe(false)
     await move(100) // 松手后指针移动不再影响比例
     expect(wrapper.get('.ag-tools').attributes('style')).toContain('width: 50%')
+  })
+})
+
+// ---------- 打开会话：按投影序号续订 ----------
+// 投影只到上一轮为止，订阅又要等拉完投影才建——中间那段空窗由服务端按「投影覆盖到的
+// 序号」重放补齐。少了这一步，另一端正在跑的那一轮就只剩回答：提问、turn.start 与
+// 已产出的增量全在 since=0（只要新事件）跳过的缓冲里。
+describe('打开会话时的订阅游标', () => {
+  it('按投影覆盖到的序号续订，重放的那一轮补齐提问、回答与生成中状态', async () => {
+    data.seq = { th1: 12 }
+    await show()
+    expect(esFor('th1').url).toContain('since=12')
+
+    const es = esFor('th1')
+    es.push({ seq: 13, type: 'user.message', turnId: 't9', clientId: 'c-phone', device: '手机端', text: '手机端问的这句' })
+    es.push({ seq: 14, type: 'turn.start', turnId: 't9' })
+    es.push({ seq: 15, type: 'delta', turnId: 't9', delta: '答到一半' })
+    await flushPromises()
+
+    const tl = timeline()
+    expect(tl).toContain('手机端问的这句')
+    expect(tl).toContain('答到一半')
+    // 这一轮在跑：本端没提交过，靠 turn.start 把「生成中」与停止按钮补上。
+    expect(wrapper.find('[aria-label="停止本轮"]').exists()).toBe(true)
+  })
+
+  it('投影里已带着在途提问时，重放的 user.message 不再添一条', async () => {
+    data.seq = { th1: 12 }
+    // 服务端把在途那一轮的提问补进了投影视图（Manager.GetWithInflight）。
+    const th = data.threads.find(t => t.id === 'th1')
+    th.state = 'running'
+    th.messages.push({ role: 'user', text: '手机端问的这句' })
+    await show()
+    esFor('th1').push({ seq: 13, type: 'user.message', turnId: 't9', clientId: 'c-phone', device: '手机端', text: '手机端问的这句' })
+    await flushPromises()
+    expect(timeline().match(/手机端问的这句/g)).toHaveLength(1)
+  })
+
+  it('内核没报序号（旧内核）时退回 since=0，只收新事件', async () => {
+    await show()
+    expect(esFor('th1').url).toContain('since=0')
   })
 })

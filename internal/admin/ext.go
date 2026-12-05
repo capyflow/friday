@@ -220,7 +220,8 @@ func historyText(m llm.Message) string {
 // 供打开页面/刷新后回显。只读查询——不触发 LLM 调用，也不创建空会话。
 func (s *Server) handleChatHistory(ctx *vhttp.Context) error {
 	if s.chat == nil {
-		return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"messages": []any{}})
+		// 没有聊天服务：没有事件，也就没有序号（客户端按 0 处理 = 只收新事件）。
+		return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"messages": []any{}, "seq": 0})
 	}
 	key := strings.TrimSpace(ctx.GinContext().Query("session"))
 	msgs := s.chat.Brain().Pool().History(ctx.Context(), key)
@@ -240,7 +241,9 @@ func (s *Server) handleChatHistory(ctx *vhttp.Context) error {
 	}
 	attachTurnUsage(out, sessionTurns(key))
 	// 被暂停的问答随历史返回（页面刷新后仍可继续）。
-	body := map[string]any{"session": key, "messages": out}
+	// seq 是「历史覆盖到的事件序号」：客户端按它续订，历史之后、订阅之前发生的
+	// 事件（另一端正在跑的那一轮）由服务端重放补齐。
+	body := map[string]any{"session": key, "messages": out, "seq": s.chat.CoveredSeq(key)}
 	if pt := s.chat.PausedTurn(key); pt != nil {
 		body["paused"] = pt
 	}

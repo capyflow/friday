@@ -462,6 +462,11 @@ type Manager struct {
 	// seqs 记每条会话最近一次广播出去的事件序号：提交接口回给前端当
 	// "我从哪一条之后开始收"的游标（契约 §2.1 的 seq）。
 	seqs map[string]int64
+	// projSeqs 记每条会话的**投影**覆盖到的事件序号（轮末落盘那一刻的最后一条
+	// 广播）。客户端打开会话时按它续订：投影之后、订阅之前发生的事件由服务端重放
+	// 补齐，否则「另一端正在跑的那一轮」的提问与已产出的回答会整段丢。
+	// 只在内存里——事件总线本身也是内存态，进程一重启缓冲就没了。
+	projSeqs map[string]int64
 	// turnCancels 是在跑轮次的取消句柄（threadID → cancel）：内核关闭时
 	// 统一中止，不留悬挂的 goroutine。
 	turnCancels map[string]context.CancelFunc
@@ -882,6 +887,7 @@ func NewManager(cfgFn func() config.AcpConfig, approver *approval.Queue, path st
 		procs:       map[string]*procState{},
 		locks:       map[string]*sync.Mutex{},
 		seqs:        map[string]int64{},
+		projSeqs:    map[string]int64{},
 		turnCancels: map[string]context.CancelFunc{},
 		path:        path,
 		cfgFn:       cfgFn,
@@ -1655,6 +1661,17 @@ func (m *Manager) currentSeq(session string) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.seqs[session]
+}
+
+// ProjectionSeq 返回这条会话的投影覆盖到的事件序号（还没落过盘就是 0）。
+//
+// 客户端打开会话时用它当订阅游标：投影里的内容已经覆盖到这一条，订阅从下一条
+// 开始收——不漏（投影之后、订阅之前发生的事件会被重放），也不重（投影里已有的
+// 轮次不会再被重放一遍）。
+func (m *Manager) ProjectionSeq(id string) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.projSeqs[id]
 }
 
 // acpSession 返回 ACP 会话的会话 key：acp:<threadID>。
@@ -2438,6 +2455,9 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 			}
 		}
 		m.appendTurnLocked(current, text, files, result, degraded, abortNote, promptErr != nil && !interrupted, errText)
+		// 投影此刻覆盖到的事件序号（轮末收尾事件 turn.end 在落盘之后才广播，不算
+		// 在内）。与落盘放在同一把锁里：读投影的人拿到的「内容 + 序号」必然配套。
+		m.projSeqs[id] = m.seqs[acpSession(id)]
 		if used, size, cost, _ := sink.context(); size > 0 {
 			current.ContextUsed = used
 			current.ContextSize = size

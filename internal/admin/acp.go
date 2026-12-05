@@ -265,14 +265,21 @@ func (s *Server) handleAcpWorkspaceDelete(ctx *vhttp.Context) error {
 }
 
 // handleAcpThreadGet 返回单个 thread（含投影消息与该会话的目录视图）。
+//
+// 消息用带在途提问的视图：另一端正在跑的那一轮，投影要轮末才落盘，事件流又可能
+// 错过（since=0 订阅跳过缓冲）——少了这一步，客户端在轮次进行中打开会话就只看得见
+// 回答、看不见提问（见 acp.Manager.GetWithInflight）。
 func (s *Server) handleAcpThreadGet(ctx *vhttp.Context) error {
 	id := ctx.GinContext().Param("id")
-	th, ok := s.acp.Get(id)
+	th, ok := s.acp.GetWithInflight(id)
 	if !ok {
 		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": "未找到该对话"})
 	}
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
 		"thread": th, "session": sessionDirs(s.acp, id),
+		// 投影覆盖到的事件序号：客户端拉完投影按它续订，投影之后、订阅之前发生
+		// 的事件（含另一端正在跑的那一轮）由服务端重放补齐。
+		"seq": s.acp.ProjectionSeq(id),
 	})
 }
 

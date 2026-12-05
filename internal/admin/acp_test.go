@@ -265,6 +265,11 @@ func TestAcpWorkspaceAndSessionEndpoints(t *testing.T) {
 	if got, _ := sess["dirs"].([]any); len(got) != 2 {
 		t.Fatalf("session.dirs 应是工作区全部目录，实际 %v", sess["dirs"])
 	}
+	// 详情要带「投影覆盖到的事件序号」：客户端按它续订，投影之后、订阅之前发生的事件
+	// 由服务端重放补齐。这条会话还没跑过轮次，所以是 0。
+	if seq, ok := body["seq"].(float64); !ok || seq != 0 {
+		t.Fatalf("详情应带投影序号 seq（未落盘为 0），实际 %v", body["seq"])
+	}
 
 	// 改名
 	if code, _ = acpCall(t, handler, token, "POST", "/api/acp/workspaces/"+wsID,

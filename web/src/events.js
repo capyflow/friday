@@ -111,7 +111,9 @@ export function subscribe(session, since, { onEvent, onResync, onState }) {
       return
     }
     if (f.type === 'resync') {
-      onResync && onResync()
+      // 把服务端的当前序号带上去：缓冲过期时那几段补不回来，客户端要据此抬高
+      // 游标（只重拉不抬游标，会一直重拉下去）。
+      onResync && onResync(f.seq || 0)
       return
     }
     // seq 跳号 = 中间漏了事件（慢连接被丢过，或缓冲已过期）：不能假装连续。

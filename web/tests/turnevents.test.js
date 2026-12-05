@@ -134,4 +134,31 @@ describe('事件翻译', () => {
     expect(onStatus).toHaveBeenCalledWith('正在等另一端的问题跑完')
     expect(c.messages).toHaveLength(0)
   })
+
+  // 按投影序号续订时，上一轮的收尾事件会被重放一次，而那一轮的内容已经在投影里
+  // （投影来的气泡不带 turnId）：不能凭空造一条空回答。
+  it('收尾事件找不到这一轮的气泡时不凭空造空气泡，但回调照常走', () => {
+    const onEnd = vi.fn()
+    const c = ctx({ onEnd })
+    c.messages.push({ role: 'bot', text: '投影里的回答', blocks: [], round: 0 })
+    applyEvent({ type: 'turn.end', turnId: 't-old', turn: { in: 1, out: 2 } }, c)
+    expect(c.messages).toHaveLength(1)
+    expect(onEnd).toHaveBeenCalledTimes(1)
+    expect(onEnd.mock.calls[0][0]).toBeNull()
+  })
+
+  it('投影里已带着这一轮提问时，重放的 user.message 只标来源、不添新气泡', () => {
+    const c = ctx()
+    c.messages.push({ role: 'user', text: '手机端问的' }) // 投影来的：不带 turnId
+    applyEvent({ type: 'user.message', clientId: 'other', text: '手机端问的', device: '手机端', turnId: 't1' }, c)
+    expect(c.messages).toHaveLength(1)
+    expect(c.messages[0]).toMatchObject({ remote: true, device: '手机端' })
+  })
+
+  it('同一句话连着问两次：第二条 user.message 不会被前一条吞掉', () => {
+    const c = ctx()
+    applyEvent({ type: 'user.message', clientId: 'other', text: '继续', turnId: 't1' }, c)
+    applyEvent({ type: 'user.message', clientId: 'other', text: '继续', turnId: 't2' }, c)
+    expect(c.messages).toHaveLength(2)
+  })
 })
