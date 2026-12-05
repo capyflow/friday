@@ -16,6 +16,7 @@ import MobileScan from './MobileScan.vue'
 import MobileServerField from './MobileServerField.vue'
 import { addrToOrigin, parseScan } from './server.js'
 import { connectTo, currentOrigin } from './native.js'
+import { watchKeyboard } from './keyboard.js'
 
 // phase: boot（探测中）| main（登录门卫之后的一切——由 store.loggedIn 分流）
 const phase = ref('boot')
@@ -102,7 +103,12 @@ async function boot() {
     srvAddr.value = currentAddr() // 离线页的地址输入框初值：当前服务器
   }
 }
-onMounted(boot)
+// 键盘弹起 / 收起探测：给 <html> 挂 .kb-open，底部导航随之收起（见 keyboard.js、mobile.css）。
+let stopKb = null
+onMounted(() => {
+  boot()
+  stopKb = watchKeyboard()
+})
 
 // 登录态变化：建立/断开长链接；登出后清现场。
 watch(() => store.loggedIn, ok => {
@@ -114,7 +120,10 @@ watch(() => store.loggedIn, ok => {
     tab.value = 'chat'
   }
 })
-onBeforeUnmount(stopPush)
+onBeforeUnmount(() => {
+  stopPush()
+  if (stopKb) { stopKb(); stopKb = null }
+})
 
 function logout() {
   api('POST', '/api/logout', {}).catch(() => {})

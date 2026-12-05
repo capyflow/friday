@@ -1,6 +1,8 @@
 package com.capyflow.friday.mobile;
 
 import android.annotation.SuppressLint;
+import android.content.ClipData;
+import android.content.Intent;
 import android.net.http.SslError;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -8,6 +10,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
@@ -73,12 +77,28 @@ public class MainActivity extends AppCompatActivity {
     /** 地址簿区块（连接视图里「连接 / 扫码配对」按钮下方），空列表时整块不渲染。 */
     private LinearLayout addrBookBox;
     private WebView webView;
+    /**
+     * 挂起的文件选择回调：onShowFileChooser 把回调交给我们，选完（或用户取消）必须
+     * 回填一次——不回填的话，网页那个 <input type="file"> 会一直卡在「选择中」，
+     * 之后再点「添加图片」也不会有任何反应。
+     */
+    private ValueCallback<android.net.Uri[]> fileCallback;
     private boolean webReady = false;
     private volatile String currentOrigin = null;
     /** 本次扫码是否由网页发起（网页要拿回扫描结果自己解析）。 */
     private boolean scanForWeb = false;
     /** TLS 探测指纹缓存（host → sha256）：一次连接内避免反复握手。 */
     private final java.util.Map<String, String> fpCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 图片选择器（网页 <input type="file"> 发起，见 chromeClient）。 */
+    private final androidx.activity.result.ActivityResultLauncher<Intent> filePicker =
+            registerForActivityResult(
+                    new androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+                    result -> {
+                        ValueCallback<android.net.Uri[]> cb = fileCallback;
+                        fileCallback = null; // 无论成败都只回填一次
+                        if (cb != null) cb.onReceiveValue(pickedUris(result.getResultCode(), result.getData()));
+                    });
 
     private final androidx.activity.result.ActivityResultLauncher<ScanOptions> scanLauncher =
             registerForActivityResult(new ScanContract(), result -> {
@@ -401,6 +421,74 @@ public class MainActivity extends AppCompatActivity {
         webView.setVisibility(View.GONE);
         // 网页（移动端登录页）需要「当前服务器地址 / 切换服务器 / 扫码」三件浏览器做不到的事
         webView.addJavascriptInterface(new NativeBridge(), BRIDGE);
+        // 文件选择（网页「添加图片」）：WebView 自己不会拉起相册，必须由
+        // WebChromeClient.onShowFileChooser 接手——没有它，网页点「添加图片」毫无反应。
+        webView.setWebChromeClient(chromeClient());
+    }
+
+    /**
+     * 文件选择：网页 <input type="file"> 的点击最终落到这里，由壳起系统选择器，
+     * 选完把 content:// Uri 交回 WebView（WebView 与本进程同 UID，读得动）。
+     */
+    private WebChromeClient chromeClient() {
+        return new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<android.net.Uri[]> cb,
+                                             FileChooserParams params) {
+                // 上一次的选择还没回填（异常路径）：先取消，否则输入框会永久卡死。
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = cb;
+
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("image/*");
+                // 网页 accept 给了具体类型（png/jpeg/webp）就照着收窄：与桌面端同一个
+                // 上传口径（内核只认这三种），免得选完 HEIC 才被服务端拒。
+                String[] mimes = concreteImageTypes(params == null ? null : params.getAcceptTypes());
+                if (mimes != null) intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true); // 网页 input 带 multiple
+                }
+                try {
+                    filePicker.launch(intent);
+                } catch (Exception e) {
+                    // 这台手机没有可用的选择器：回填 null（等于用户取消），别让网页干等
+                    fileCallback = null;
+                    cb.onReceiveValue(null);
+                    toast("打不开图片选择器");
+                }
+                return true; // 已由壳接手
+            }
+        };
+    }
+
+    /**
+     * 网页 accept 里的具体图片类型 → Intent.EXTRA_MIME_TYPES。
+     * 只要出现通配（image 开头带星号，或任意类型）就返回 null：让选择器按 image 全类型收，
+     * 不把可选范围收成空（个别机型不认 EXTRA_MIME_TYPES，宁可放宽也别让相册打不开）。
+     */
+    private static String[] concreteImageTypes(String[] accept) {
+        if (accept == null || accept.length == 0) return null;
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String a : accept) {
+            if (a == null) continue;
+            String t = a.trim().toLowerCase(java.util.Locale.ROOT);
+            if (t.isEmpty() || t.contains("*") || !t.startsWith("image/")) return null;
+            if (!out.contains(t)) out.add(t);
+        }
+        return out.isEmpty() ? null : out.toArray(new String[0]);
+    }
+
+    /** 选择器结果 → Uri 数组：多选走 ClipData，单选取 data；取消或空结果返回 null。 */
+    private static android.net.Uri[] pickedUris(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) return null;
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            android.net.Uri[] uris = new android.net.Uri[clip.getItemCount()];
+            for (int i = 0; i < clip.getItemCount(); i++) uris[i] = clip.getItemAt(i).getUri();
+            return uris;
+        }
+        return data.getData() != null ? new android.net.Uri[]{ data.getData() } : null;
     }
 
     private void openWebView(String origin, String fullUrl) {

@@ -16,6 +16,7 @@ import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
 import { applyEvent } from '../turnevents.js'
 import TimelineBlocks from '../components/TimelineBlocks.vue'
+import { onKeyboard } from './keyboard.js'
 
 const props = defineProps({
   kind: { type: String, required: true }, // 'main'（生活模式）| 'thread'（智能体）
@@ -88,13 +89,31 @@ async function load() {
   scrollBottom()
 }
 
+// 键盘弹起会把可视区压矮：打字前就贴着底的话，弹起后继续贴底，别让最后一条回复被
+// 键盘挡掉。focus 那一刻（键盘还没弹）先记下当时是否贴底，弹起后再按这个记号决定
+// 要不要拽回底部——正在翻历史的人不拽。
+let stickOnKb = true
+let stopKb = null
+function atBottom() {
+  const el = scroller.value
+  return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 60
+}
+function noteStick() { stickOnKb = atBottom() }
+
 onMounted(() => {
   load()
   startEvents()
   stopKeep = createFootScrollKeep(() => scroller.value, () => footEl.value)
+  stopKb = onKeyboard(open => {
+    if (!open || !stickOnKb) return
+    scrollBottom()
+    // 输入法是带动画弹起来的，高度会接着变几次：尾巴上再贴一次底。
+    setTimeout(() => { if (stickOnKb) scrollBottom() }, 300)
+  })
 })
 onBeforeUnmount(() => {
   if (stopKeep) { stopKeep(); stopKeep = null }
+  if (stopKb) { stopKb(); stopKb = null }
 })
 watch(() => props.kind === 'thread' && props.thread && props.thread.id, () => {
   load()
@@ -336,7 +355,7 @@ defineExpose({ load })
 
 <template>
   <div class="m-chat">
-    <div ref="scroller" class="m-chat-list" @click="e => { const c = e.target.closest?.('.file-chip'); if (c?.dataset.path) emit('preview', c.dataset.path) }">
+    <div ref="scroller" class="m-chat-list" @scroll="noteStick" @click="e => { const c = e.target.closest?.('.file-chip'); if (c?.dataset.path) emit('preview', c.dataset.path) }">
       <template v-for="(m, i) in messages" :key="i">
         <div v-if="m.role === 'note'" class="ag-note">{{ m.text }}</div>
         <div v-else class="mrow" :class="m.role">
@@ -398,6 +417,7 @@ defineExpose({ load })
         <textarea v-model="input" class="m-input grow" rows="1" enterkeyhint="send"
                   :placeholder="streaming ? '正在回答…' : (agentName() ? '给 ' + agentName() + ' 派活…' : '说点什么…')"
                   :disabled="streaming"
+                  @focus="noteStick"
                   @keydown.enter.exact.prevent="send"
                   @input="e => { e.target.style.height = 'auto'; e.target.style.height = Math.min(e.target.scrollHeight, 120) + 'px' }"></textarea>
         <button v-if="streaming" class="m-btn stop" type="button" aria-label="停止" @click="stop">

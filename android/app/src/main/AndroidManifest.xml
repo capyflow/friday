@@ -12,10 +12,15 @@
         android:usesCleartextTraffic="false"
         android:allowBackup="true">
 
+        <!-- adjustResize：键盘弹起只把窗口压矮——WebView 高度变小，输入框跟着浮到键盘
+             上沿，头部与列表留在原位。缺这一项时系统按 adjustPan 处理，整个窗口被顶上去，
+             整页 UI 一起浮动。keyboardHidden 仍留在 configChanges 里：键盘开关不该重建
+             Activity（重建会丢 WebView 里的登录态与对话现场）。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

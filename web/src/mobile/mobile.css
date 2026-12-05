@@ -266,6 +266,14 @@ textarea.m-input { resize: none; line-height: 1.5; }
 .m-composer-row .m-input { flex: 1; min-height: 42px; max-height: 120px; }
 .m-composer-row .m-btn { width: 42px; height: 42px; padding: 0; border-radius: 12px; flex: none; }
 
+/* ---------- 键盘弹起 ---------- */
+/* 键盘弹起时只有输入框往上浮：底部导航收起（否则它会夹在输入框和键盘之间），输入框
+   直接贴到键盘上沿，头部与对话列表留在原位。.kb-open 由 keyboard.js 按可视高度变化
+   挂到 <html> 上（壳里 adjustResize 与浏览器 visualViewport 两种情况都测得到）。 */
+.kb-open .m-nav { display: none; }
+/* 键盘已经顶到输入框下沿：Home 条安全区那截内边距不再需要，留着只会多出一段空白。 */
+.kb-open .m-composer { padding-bottom: 8px; }
+
 /* 会话配置 chips：输入框上方一行，横向滚动不换行；点开底部弹层选 */
 .m-cap-row { display: flex; gap: 6px; overflow-x: auto; padding: 0 2px; scrollbar-width: none; }
 .m-cap-row::-webkit-scrollbar { display: none; }
