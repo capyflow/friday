@@ -294,6 +294,30 @@ func TestDownloadSucceeds(t *testing.T) {
 	}
 }
 
+func TestCheckResetsStaleReadyDownload(t *testing.T) {
+	payload := []byte("v1-content")
+	p := &fakeProvider{m: manifestFor("0.7.9", platformKey(""), payload), body: payload}
+	e := testEngine(t, "0.7.8", p)
+
+	if _, err := e.StartDownload(context.Background()); err != nil {
+		t.Fatalf("开始下载: %v", err)
+	}
+	waitDownload(t, e, DownloadReady)
+
+	// 发布侧重打包：同版本、内容换新（sha 变了）
+	payload2 := []byte("v2-content")
+	p.mu.Lock()
+	p.m = manifestFor("0.7.9", platformKey(""), payload2)
+	p.mu.Unlock()
+	st := e.Check(context.Background(), CheckOptions{Refresh: true})
+	if st.Download.State != DownloadIdle {
+		t.Fatalf("sha 变了应作废旧下载: %+v", st.Download)
+	}
+	if st.Available == nil || !*st.Available {
+		t.Fatalf("仍应提示有更新: %+v", st)
+	}
+}
+
 func TestDownloadSHAMismatch(t *testing.T) {
 	payload := []byte("apk-bytes")
 	m := manifestFor("0.7.8", platformKey(""), payload)
@@ -323,7 +347,7 @@ func waitDownload(t *testing.T, e *Engine, want string) DownloadState {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		st := e.downloadSnapshot("")
+		st := e.downloadSnapshot("", "")
 		if st.State == want {
 			return st
 		}
@@ -332,7 +356,7 @@ func waitDownload(t *testing.T, e *Engine, want string) DownloadState {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("等待下载状态 %q 超时，当前 %+v", want, e.downloadSnapshot(""))
+	t.Fatalf("等待下载状态 %q 超时，当前 %+v", want, e.downloadSnapshot("", ""))
 	return DownloadState{}
 }
 

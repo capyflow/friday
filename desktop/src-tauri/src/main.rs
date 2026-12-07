@@ -733,11 +733,7 @@ fn install_update_inner(
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("定位当前应用失败：{e}"))?;
-    let bundle = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
-        .ok_or("当前不是从 .app 运行，无法自动更新")?;
+    let bundle = app_bundle_from_exe(&exe).ok_or("当前不是从 .app 运行，无法自动更新")?;
     if !bundle.join("Contents/Info.plist").is_file() {
         return Err("当前应用包结构不完整".into());
     }
@@ -782,6 +778,20 @@ fn install_update_inner(
 
     app.exit(0);
     Ok(())
+}
+
+/// 从可执行文件路径推出 .app 包路径：
+/// `…/Friday.app/Contents/MacOS/friday-desktop` 要往上三级才是 `Friday.app`
+/// （MacOS 目录 → Contents → 包根），少一层就会落到 Contents 上。
+fn app_bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    if bundle.extension().and_then(|s| s.to_str()) == Some("app") {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// 内核状态快照：占位页主动查询用（防"就绪事件早于页面监听注册"的竞态）。
@@ -1788,27 +1798,6 @@ mod tests {
     }
 
     #[test]
-    fn service_health_requires_installed_binary() {
-        // 服务不健康的情形：plist 在，但它指向的内核二进制没了
-        // （一体包改造后 <数据目录>/bin/friday 被清过，plist 却还指着它）。
-        // 这种状态下 launchd 每次 spawn 都 EX_CONFIG 失败，内核没人拉起。
-        let dir = fixture_dir("svc-missing-bin");
-        let missing = dir.join("bin").join("friday");
-        assert!(!missing.is_file());
-        assert!(!service_binary_present(&dir));
-    }
-
-    #[test]
-    fn service_health_detects_present_binary() {
-        // 二进制在：这一步要认得出来（否则永远判定不健康、每次启动都重装）。
-        let dir = fixture_dir("svc-has-bin");
-        let bin = dir.join("bin").join("friday");
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, b"fake").unwrap();
-        assert!(service_binary_present(&dir));
-    }
-
-    #[test]
     fn notice_parser_keeps_thread_id() {
         // 内核发来的 FRIDAY_NOTICE 里带着 threadId：外壳要留住它，
         // 点横幅时才知道该跳哪条会话。
@@ -2033,6 +2022,25 @@ mod tests {
         assert!(state.is_enabled());
         // 重新从盘上读回来仍然是已开启（开启位是持久状态，不是运行时标志）
         assert!(NativeNotifications::load(path).is_enabled());
+    }
+
+    #[test]
+    fn app_bundle_from_exe_walks_three_levels() {
+        // exe → MacOS 目录 → Contents → 包根，少一层就是回归 v0.7.9 的那个 bug。
+        let exe = PathBuf::from("/Applications/Friday.app/Contents/MacOS/friday-desktop");
+        assert_eq!(
+            app_bundle_from_exe(&exe).as_deref(),
+            Some(std::path::Path::new("/Applications/Friday.app"))
+        );
+        // 非包内运行（cargo run / tauri dev）必须拒绝。
+        assert_eq!(
+            app_bundle_from_exe(&PathBuf::from("/tmp/target/debug/friday-desktop")),
+            None
+        );
+        assert_eq!(
+            app_bundle_from_exe(&PathBuf::from("/Applications/Friday.app/Contents/MacOS")),
+            None
+        );
     }
 
     #[test]

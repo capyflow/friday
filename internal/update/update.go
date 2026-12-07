@@ -138,6 +138,7 @@ type download struct {
 	path     string
 	err      string
 	cancel   context.CancelFunc
+	done     chan struct{} // runDownload 收尾时关闭：换包重下前等它清理完半成品
 }
 
 // New 构造更新引擎。Source 非法不会让启动失败：错误留给 Check 以状态形式返回，
@@ -183,7 +184,7 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 	if clientVersion != "" {
 		current = clientVersion
 	}
-	st := State{Current: current, Mode: modeFor(o.Platform), Download: e.downloadSnapshot("")}
+	st := State{Current: current, Mode: modeFor(o.Platform), Download: e.downloadSnapshot("", "")}
 	if e.sourceErr != nil {
 		st.Error = e.sourceErr.Error()
 		return st
@@ -216,20 +217,20 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 		avail := false
 		st.Available = &avail
 		st.Error = fmt.Sprintf("最新版 %s 暂未提供当前平台的安装包", m.Version)
-		st.Download = e.downloadSnapshot(m.Version)
+		st.Download = e.downloadSnapshot(m.Version, "")
 		return st
 	}
 	st.Asset = &AssetInfo{Name: a.Name, Size: a.Size, SHA256: a.SHA256, URL: a.URL, VersionCode: a.VersionCode}
 
 	if unknownClient || !comparableVersion(current) {
 		// 版本号不可比：能拿出清单，但不替你判断新旧。
-		st.Download = e.downloadSnapshot(m.Version)
+		st.Download = e.downloadSnapshot(m.Version, a.SHA256)
 		return st
 	}
 	cmp, err := compareVersions(m.Version, current)
 	if err != nil {
 		st.Error = err.Error()
-		st.Download = e.downloadSnapshot(m.Version)
+		st.Download = e.downloadSnapshot(m.Version, a.SHA256)
 		return st
 	}
 	avail := cmp > 0
@@ -237,7 +238,7 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 	if !avail {
 		st.Asset = nil
 	}
-	st.Download = e.downloadSnapshot(m.Version)
+	st.Download = e.downloadSnapshot(m.Version, a.SHA256)
 	return st
 }
 
@@ -259,12 +260,25 @@ func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {
 
 	e.dlMu.Lock()
 	if e.dl != nil {
-		if e.dl.state == DownloadDownloading || (e.dl.state == DownloadReady && e.dl.version == m.Version) {
+		same := e.dl.version == m.Version && strings.EqualFold(e.dl.asset.SHA256, a.SHA256)
+		if (e.dl.state == DownloadDownloading || e.dl.state == DownloadReady) && same {
 			st := e.dl.snapshot()
 			e.dlMu.Unlock()
 			return st, nil
 		}
+		// 版本或内容变了（发布侧重打包）：作废旧任务，等它清完半成品再开新的，
+		// 避免新旧两个 goroutine 写同一个 .part。
+		old := e.dl
+		if old.cancel != nil {
+			old.cancel()
+		}
 		e.dl = nil
+		e.dlMu.Unlock()
+		select {
+		case <-old.done:
+		case <-time.After(5 * time.Second):
+		}
+		e.dlMu.Lock()
 	}
 	dir := filepath.Join(e.dataDir, "updates", m.Version)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -279,6 +293,7 @@ func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {
 		total:   a.Size,
 		path:    filepath.Join(dir, filepath.Base(a.Name)),
 		cancel:  cancel,
+		done:    make(chan struct{}),
 	}
 	e.dl = d
 	st := d.snapshot()
@@ -299,6 +314,7 @@ func (e *Engine) CancelDownload() {
 
 // runDownload 在后台下载。状态最终落在 job 上，Context 取消时清掉半成品。
 func (e *Engine) runDownload(ctx context.Context, d *download) {
+	defer close(d.done)
 	err := e.download(ctx, d)
 	e.dlMu.Lock()
 	defer e.dlMu.Unlock()
@@ -377,15 +393,17 @@ func (e *Engine) download(ctx context.Context, d *download) error {
 	return nil
 }
 
-// downloadSnapshot 返回当前任务快照。latest 非空且与任务版本不同时，说明清单
-// 已经换了版本，取消旧任务并清空，避免把过期包当成新版本。
-func (e *Engine) downloadSnapshot(latest string) DownloadState {
+// downloadSnapshot 返回当前任务快照。latest 非空且与任务版本不同、或同版本但
+// sha256 变了（发布侧重打包）时，取消旧任务并清空，避免把过期包当成新版本装。
+func (e *Engine) downloadSnapshot(latest, wantSha string) DownloadState {
 	e.dlMu.Lock()
 	defer e.dlMu.Unlock()
 	if e.dl == nil {
 		return DownloadState{State: DownloadIdle}
 	}
-	if latest != "" && e.dl.version != latest {
+	stale := latest != "" && e.dl.version != latest
+	stale = stale || (wantSha != "" && !strings.EqualFold(e.dl.asset.SHA256, wantSha))
+	if stale {
 		if e.dl.cancel != nil {
 			e.dl.cancel()
 		}

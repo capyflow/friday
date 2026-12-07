@@ -152,7 +152,7 @@ onBeforeUnmount(() => {
       <div class="update-head">
         <div>
           <h3 id="updateTitle">检查更新</h3>
-          <p class="meta">当前版本 v{{ state?.current || '—' }}</p>
+          <p class="meta">当前版本 {{ state?.current || '—' }}</p>
         </div>
         <button class="set-close" type="button" aria-label="关闭" @click="close">✕</button>
       </div>
@@ -169,7 +169,7 @@ onBeforeUnmount(() => {
                 发现新版本 <b>v{{ state.latest }}</b>
                 <span v-if="sizeText" class="meta">（{{ sizeText }}）</span>
               </p>
-              <p v-else-if="state.available === false">已是最新版本 <b>v{{ state.current }}</b></p>
+              <p v-else-if="state.available === false">已是最新版本 <b>{{ state.current }}</b></p>
               <p v-else-if="state.latest">最新版本 <b>v{{ state.latest }}</b>，当前版本无法比较。</p>
               <p v-if="state.error" class="up-err">{{ state.error }}</p>
               <p v-if="state.stale" class="meta">网络检查失败，以上是上次缓存的结果。</p>
