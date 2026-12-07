@@ -1829,13 +1829,13 @@ function previewImages(urls, at = 0) {
                  stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
           </button>
         </header>
-        <!-- 状态带：执行中给用时与停止，失败给原因与重试，待处理指向审批卡。
+        <!-- 状态带只负责显示状态：执行中给用时，失败给原因，待处理指向审批卡。
+             停止本轮在输入框旁（halt-btn），这里不再重复放操作键。
              只在有状态时出现，空闲不占一行。 -->
         <div v-if="curStatus && curStatus.id !== 'idle'" class="ag-statusbar" :class="'st-' + curStatus.tone" role="status">
           <SessionStatusBadge :status="curStatus" :elapsed="curElapsed" />
           <span v-if="curStatus.detail" class="ag-status-detail">{{ curStatus.detail }}</span>
-          <button v-if="curStatus.id === 'running'" class="btn sm" type="button" @click="stop">停止</button>
-          <button v-else-if="curStatus.id === 'failed'" class="btn sm" type="button" @click="retryLast">重试</button>
+          <button v-if="curStatus.id === 'failed'" class="btn sm" type="button" @click="retryLast">重试</button>
         </div>
         <p v-if="STATE_HINT[current.state]" class="ag-hint">{{ STATE_HINT[current.state] }}</p>
         <div ref="scroller" class="ag-scroller">

@@ -1125,6 +1125,10 @@ describe('一轮进行中切换会话', () => {
     expect(timeline()).toContain('写到一半')
     expect(timeline()).toContain('继续写')
     expect(wrapper.get('[aria-label="停止本轮"]').exists()).toBe(true) // 仍是进行中
+    // 状态带只展示状态：执行中的停止键在输入框旁，状态带里不放操作
+    const stBar = wrapper.get('.ag-statusbar')
+    expect(stBar.text()).toContain('执行中')
+    expect(stBar.findAll('button')).toHaveLength(0)
     expect(wrapper.findAll('.ag-item .ss-badge.st-run')).toHaveLength(1) // 正在看的也标出来，状态不因"在看"而隐藏
     turn.close()
   })
