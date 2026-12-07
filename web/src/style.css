@@ -1132,6 +1132,33 @@ html[data-theme="dark"] .modal {
 .modal p { margin: 0 0 16px; font-size: 13px; line-height: 1.7; color: var(--muted-fg); }
 .modal .btn { width: 100%; }
 
+/* ---------- 检查更新弹窗（macOS 应用菜单触发，见 UpdateDialog.vue） ---------- */
+.update-dialog { display: flex; flex-direction: column; overflow: hidden;
+  width: min(460px, calc(100vw - 48px)); max-height: min(640px, 82vh);
+  background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: var(--shadow-overlay); }
+html[data-theme="dark"] .update-dialog {
+  background: rgba(24,24,24,.96);
+  backdrop-filter: blur(28px) saturate(1.4); -webkit-backdrop-filter: blur(28px) saturate(1.4);
+  border-color: rgba(255,255,255,.1); }
+.update-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 12px;
+  border-bottom: 1px solid var(--border); }
+.update-head h3 { font-size: 15px; font-weight: 650; color: var(--fg); }
+.update-head .meta { margin-top: 2px; }
+.update-head .set-close { margin-left: auto; }
+.update-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px; }
+.update-body p { margin: 0 0 10px; font-size: 13px; line-height: 1.7; color: var(--muted-fg); }
+.update-body p:last-child { margin-bottom: 0; }
+.update-body b { color: var(--fg); font-weight: 650; }
+.update-body .up-err { color: var(--danger); }
+.up-notes { margin: 12px 0 0; padding: 12px; max-height: 240px; overflow-y: auto;
+  white-space: pre-wrap; word-break: break-word;
+  font-family: inherit; font-size: 12.5px; line-height: 1.7; color: var(--muted-fg);
+  background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.update-actions { display: flex; justify-content: flex-end; gap: 10px;
+  padding: 12px 20px 16px; border-top: 1px solid var(--border); }
+.update-actions .btn { width: auto; }
+
 /* ---------- 设置弹窗（左导航 + 右内容） ---------- */
 .set-mask { position: fixed; inset: 0; z-index: 205; background: rgba(24,24,27,.45);
   display: flex; align-items: center; justify-content: center; padding: 24px; }

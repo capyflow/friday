@@ -14,6 +14,7 @@ import AutoView from './components/AutoView.vue'
 import BlinkoView from './components/BlinkoView.vue'
 import NotificationsView from './components/NotificationsView.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import UpdateDialog from './components/UpdateDialog.vue'
 import ApprovalCards from './components/ApprovalCards.vue'
 import SetupView from './components/SetupView.vue'
 import { startNotifications, stopNotifications } from './notifications.js'
@@ -290,6 +291,7 @@ async function logout() {
   </div>
 
   <SettingsModal v-if="store.settingsOpen" @close="store.settingsOpen = false" @logout="logout" />
+  <UpdateDialog />
 
   <ApprovalCards />
   <div id="toast" :class="{ show: toastState.show, err: toastState.err }" role="status" aria-live="polite">{{ toastState.text }}</div>

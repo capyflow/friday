@@ -862,6 +862,14 @@ fn main() {
                 show_main_window(&win);
             }
         }))
+        .on_menu_event(|app, event| {
+            // 应用菜单「检查更新…」：只把动作交给内核页面，检查/展示都在 Go+web 那侧，
+            // 壳不重复实现更新逻辑（docs/APP-UPDATE.md）。
+            if event.id() == "check_update" {
+                show_main(app);
+                let _ = app.emit("check-update", ());
+            }
+        })
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -904,6 +912,9 @@ fn main() {
                 dead_reason: Mutex::new(None),
                 palette_shortcut,
             });
+            #[cfg(target_os = "macos")]
+            setup_app_menu(app.handle())
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             setup_tray(app)?;
             if let Some(win) = app.get_webview_window("main") {
                 let cloned = win.clone();
@@ -958,6 +969,22 @@ fn main() {
                 _ => {}
             }
         });
+}
+
+/// macOS 应用菜单（左上角 Friday）插入「检查更新…」。
+///
+/// 只补这一项，About / Services / Hide / Quit 仍用 Tauri 默认菜单；点击后发事件给主窗口，
+/// 由内核页面调用 /api/update 并弹窗，避免壳里再写一套版本比较。
+#[cfg(target_os = "macos")]
+fn setup_app_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::MenuItemKind;
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        let item = MenuItem::with_id(app, "check_update", "检查更新…", true, None::<&str>)?;
+        app_menu.insert(&item, 1)?; // About 之后、第一个分隔线之前
+    }
+    app.set_menu(menu)?;
+    Ok(())
 }
 
 fn show_main(app: &tauri::AppHandle) {
