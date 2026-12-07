@@ -195,3 +195,37 @@ describe('文件抽屉 · 切项目/切会话', () => {
     expect(w.text()).not.toContain('b.go')
   })
 })
+
+// 会话列表每 15s 轻刷一次（WorkspaceView 的轮询）：thread 会换成新对象，id 与
+// 工作区都没变。这条守的是「刷新不等于换会话」——正看着的文件不能被重置成空态。
+describe('文件抽屉 · 列表定时刷新', () => {
+  beforeEach(() => {
+    api.mockReset()
+    api.mockImplementation(async (method, url) => {
+      if (url.startsWith('/api/files/preview')) {
+        return { kind: 'text', name: 'a.go', path: '/home/u/proj/a.go', size: 12, content: 'package main' }
+      }
+      const p = decodeURIComponent((url.match(/[?&]path=(.*)$/) || [])[1] || '')
+      return { path: p, entries: p === '' ? [{ name: 'a.go', path: 'a.go', dir: false, size: 12 }] : [] }
+    })
+  })
+
+  it('同一个会话换成新对象（id 不变）时，已打开的文件预览保持原样', async () => {
+    const w = mount(WorkspaceFilesDrawer, {
+      props: { thread, messages, workspaceId: 'ws1' },
+      global: { stubs: { teleport: true } },
+    })
+    w.vm.open('files')
+    await flushPromises()
+    await w.get('.wfd-row').trigger('click')
+    await flushPromises()
+    expect(w.get('.wfd-code').text()).toContain('package main')
+
+    api.mockClear()
+    await w.setProps({ thread: { ...thread } }) // 轮询后的新对象，字段一致
+    await flushPromises()
+
+    expect(w.get('.wfd-code').text()).toContain('package main')
+    expect(api).not.toHaveBeenCalled() // 没走 resetTree，不必重拉目录
+  })
+})

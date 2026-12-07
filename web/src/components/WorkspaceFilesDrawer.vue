@@ -664,7 +664,10 @@ watch(() => props.activeTab, v => {
   switchTab(v)
 })
 
-watch(() => [props.thread?.id, props.workspaceId], () => {
+// 注意用多源写法：写成 `watch(() => [a, b])` 时 getter 每次返回新数组，
+// 父组件每 15s 刷新一次会话列表（thread 换成新对象、id 不变）就会触发，
+// 把正打开的文件预览和改动缓存清空——用户看到的就是「文件过一会儿自动关了」。
+watch([() => props.thread?.id, () => props.workspaceId], () => {
   // 缓存属于上一条会话/上一个项目，先无条件作废：抽屉关着时也要清，否则重开
   // 「本轮改动」还会看到上个项目那一轮的文件。
   resetChangesCache()
