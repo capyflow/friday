@@ -169,6 +169,7 @@ import (
 	"github.com/capyflow/friday/internal/todo"
 	"github.com/capyflow/friday/internal/tools"
 	"github.com/capyflow/friday/internal/trace"
+	"github.com/capyflow/friday/internal/update"
 	"github.com/capyflow/friday/internal/web"
 )
 
@@ -215,6 +216,8 @@ func webdistFile(name string) ([]byte, bool) {
 
 // Info 是由 main 注入的管家静态运行信息（展示用）。
 type Info struct {
+	// Version 是内核版本（构建时注入），「关于」页与更新检查都以此为口径。
+	Version   string
 	Model     string
 	BaseURL   string
 	TaskFile  string
@@ -246,6 +249,7 @@ type Server struct {
 	mcpUpdateMu   sync.Mutex
 	acpUpdateMu   sync.Mutex
 	skillUpdateMu sync.Mutex
+	update        *update.Engine // 应用更新（检查/下载；安装交给壳）
 	notifications *notification.Center
 	noticeHub     *noticeHub // 通知长链接（手机端实时推送；通知中心挂钩子写入）
 	heartbeatFile string     // HEARTBEAT.md 路径
@@ -311,6 +315,8 @@ type Options struct {
 	// TLS 局域网门选项（nil = 不启用）：Port 为 0.0.0.0 HTTPS 监听端口，
 	// Dir 为证书目录（数据目录 tls/，CA 与叶子证书见 cert.go）。
 	TLS *TLSOptions
+	// Update 应用更新引擎（nil = 不挂载 /api/update；主程序默认都会注入）。
+	Update *update.Engine
 }
 
 // TLSOptions 局域网 HTTPS 门的启动参数。
@@ -387,6 +393,7 @@ func New(o Options) *Server {
 		heartbeatFile: o.HeartbeatFile,
 		info:          o.Info,
 		startedAt:     time.Now(),
+		update:        o.Update,
 		notifications: o.Notifications,
 		pricer:        o.Pricer,
 		guard:         o.Guard,
@@ -573,6 +580,11 @@ func (s *Server) Handler() http.Handler {
 	root.AddRouter([]string{http.MethodGet}, "/api/usage", s.wrap(s.handleUsage))
 	root.AddRouter([]string{http.MethodPost}, "/api/logout", s.wrap(s.handleLogout))
 	root.AddRouter([]string{http.MethodGet}, "/api/status", s.wrap(s.handleStatus))
+	if s.update != nil {
+		// 应用更新：检查/下载由内核统一做，安装动作在各自的壳（见 docs/APP-UPDATE.md）。
+		root.AddRouter([]string{http.MethodGet}, "/api/update", s.wrap(s.handleUpdate))
+		root.AddRouter([]string{http.MethodPost}, "/api/update/download", s.wrap(s.handleUpdateDownload))
+	}
 	root.AddRouter([]string{http.MethodGet}, "/api/tasks", s.wrap(s.handleListTasks))
 	root.AddRouter([]string{http.MethodPost}, "/api/tasks", s.wrap(s.handleCreateTask))
 	root.AddRouter([]string{http.MethodPut}, "/api/tasks/:id", s.wrap(s.handleUpdateTask))
@@ -961,7 +973,12 @@ func (s *Server) handleStatus(ctx *vhttp.Context) error {
 	if entryWindow <= 0 {
 		entryWindow = llm.GetContextWindow(model)
 	}
+	version := strings.TrimSpace(s.info.Version)
+	if version == "" {
+		version = "dev"
+	}
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
+		"version":          version,
 		"startedAt":        s.startedAt.Format(time.RFC3339),
 		"uptimeSeconds":    int(time.Since(s.startedAt).Seconds()),
 		"provider":         map[string]any{"model": model, "baseURL": baseURL, "inputs": inputs, "contextWindow": entryWindow},

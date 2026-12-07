@@ -179,6 +179,13 @@ admin:
   # username: aaron
   # password: your-password-at-least-6-chars
 
+# 应用更新源：留空默认 github://capyflow/friday（读 Release 里的 latest.json）。
+# 换镜像/对象存储只改这一行，客户端其余逻辑与安装流程不变；
+# 例：source: https://friday.example.com/latest.json（S3/OSS/CDN/自建静态站）。
+# 私有桶不要把密钥写在这里或编进二进制——用公共读、预签名 URL 或带 token 的代理。
+# update:
+#   source: github://capyflow/friday
+
 # 内置终端：在 app 里开一个真的交互式 shell（服务端 PTY，界面用 xterm.js 渲染）。
 # 人在这里敲的命令不经过 exec_command 的白名单/审批——它是给你自己用的，不是给 agent 用的。
 # 硬边界（配置关不掉）：只有本机回环能连上，远程/Docker 部署里这个入口直接不可用，

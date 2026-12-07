@@ -35,6 +35,7 @@ type Config struct {
 	Chan        ChanConfig        `yaml:"chan"`
 	File        FileConfig        `yaml:"file"`
 	Admin       AdminConfig       `yaml:"admin"`
+	Update      UpdateConfig      `yaml:"update"`
 	Memory      MemoryConfig      `yaml:"memory"`
 	Context     ContextConfig     `yaml:"context"`
 	Tools       ToolsConfig       `yaml:"tools"`
@@ -153,6 +154,14 @@ type TLSConfig struct {
 	ExtraDomains []string `yaml:"extraDomains"`
 	// ExtraIPs 额外写进证书 SAN 的 IP。网卡上扫不到的固定地址用它（如反代上游）。
 	ExtraIPs []string `yaml:"extraIPs"`
+}
+
+// UpdateConfig 是应用内更新的参数。
+type UpdateConfig struct {
+	// Source 是更新源：github://owner/repo（GitHub Release 里的 latest.json），
+	// 或 https://host/path/latest.json（S3/OSS/CDN/自建静态站）。
+	// 留空默认 github://capyflow/friday；换镜像/换桶只改这一行。
+	Source string `yaml:"source"`
 }
 
 // IsEnabled 返回 TLS 局域网门是否开启（未配置时默认关闭）。
@@ -1464,6 +1473,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Admin.AccountFile == "" {
 		c.Admin.AccountFile = "admin-account.json"
+	}
+	if strings.TrimSpace(c.Update.Source) == "" {
+		c.Update.Source = "github://capyflow/friday"
 	}
 	if c.Admin.TLS != nil && c.Admin.TLS.Port == 0 {
 		c.Admin.TLS.Port = 45679

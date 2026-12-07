@@ -71,6 +71,7 @@ import (
 	"github.com/capyflow/friday/internal/terminal"
 	"github.com/capyflow/friday/internal/todo"
 	"github.com/capyflow/friday/internal/trace"
+	"github.com/capyflow/friday/internal/update"
 	"github.com/capyflow/friday/internal/usage"
 	"github.com/capyflow/friday/internal/web"
 )
@@ -80,6 +81,15 @@ const heartbeatTaskID = "heartbeat"
 
 // version 构建时经 -ldflags "-X main.version=vX.Y.Z" 注入。
 var version = "dev"
+
+// updateSource 取配置里的更新源；FRIDAY_UPDATE_SOURCE 仅供本机联调覆盖
+// （例如指向 http://127.0.0.1:9000/latest.json），正常使用不需要设置。
+func updateSource(configured string) string {
+	if v := strings.TrimSpace(os.Getenv("FRIDAY_UPDATE_SOURCE")); v != "" {
+		return v
+	}
+	return configured
+}
 
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "配置文件路径")
@@ -674,7 +684,8 @@ func main() {
 			Engine:        eng,
 			Todos:         todos,
 			Memory:        deps.Memory,
-			Info:          admin.Info{Model: current.Provider.Model, BaseURL: current.Provider.BaseURL, TaskFile: cfg.TaskFile, TodoFile: cfg.TodoFile, MemoryDir: cfg.Memory.Dir},
+			Info:          admin.Info{Version: version, Model: current.Provider.Model, BaseURL: current.Provider.BaseURL, TaskFile: cfg.TaskFile, TodoFile: cfg.TodoFile, MemoryDir: cfg.Memory.Dir},
+			Update:        update.New(update.Options{CurrentVersion: version, Source: updateSource(cfg.Update.Source)}),
 			Chat:          chat,
 			Cfg:           cfg,
 			ConfigPath:    *cfgPath,
