@@ -232,6 +232,7 @@ textarea.m-input { resize: none; line-height: 1.5; }
 .m-sum-chip.run { color: #16A34A; background: rgba(22, 163, 74, .1); }
 .m-sum-chip.wait { color: #B45309; background: rgba(245, 158, 11, .14); }
 .m-sum-chip.bad { color: #DC2626; background: rgba(239, 68, 68, .1); }
+.m-sum-chip.info { color: #2563EB; background: rgba(37, 99, 235, .1); }
 
 /* ---------- 审批卡（会话内联 / 跨会话清单共用） ---------- */
 .m-approvals { display: flex; flex-direction: column; gap: 8px; max-height: 42vh; overflow-y: auto; }

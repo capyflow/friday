@@ -351,6 +351,7 @@ defineExpose({ load })
           <span v-if="wsSummary(w.id).running" class="m-sum-chip run">{{ wsSummary(w.id).running }} 执行</span>
           <span v-if="wsSummary(w.id).needsYou" class="m-sum-chip wait">{{ wsSummary(w.id).needsYou }} 待处理</span>
           <span v-if="wsSummary(w.id).failed" class="m-sum-chip bad">{{ wsSummary(w.id).failed }} 失败</span>
+          <span v-if="wsSummary(w.id).fresh" class="m-sum-chip info">{{ wsSummary(w.id).fresh }} 未读</span>
         </button>
         <div v-if="loading" class="m-empty">加载中…</div>
       </div>
