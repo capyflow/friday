@@ -96,6 +96,34 @@ describe('检查更新弹窗', () => {
     })
   })
 
+  it('下载更新显示进度，完成后变成重启入口', async () => {
+    nativeEnv()
+    vi.useFakeTimers()
+    api.mockResolvedValue(updateState())
+    const w = await openDialog()
+
+    api.mockResolvedValueOnce({ state: 'downloading', received: 512 * 1024, total: 2 * 1024 * 1024 })
+    await buttonByText(w, '下载更新').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/update/download')
+    expect(w.text()).toContain('下载中 25%')
+    expect(w.text()).toContain('正在下载 512 KB / 2.0 MB')
+
+    api.mockResolvedValueOnce(updateState({
+      download: {
+        state: 'ready', received: 2 * 1024 * 1024, total: 2 * 1024 * 1024,
+        path: '/data/updates/0.7.9/Friday_0.7.9_aarch64.dmg',
+      },
+    }))
+    await vi.advanceTimersByTimeAsync(600)
+    await flushPromises()
+    expect(w.text()).toContain('更新包已下载并校验')
+    expect(buttonByText(w, '重启并更新')).toBeTruthy()
+
+    w.unmount()
+    vi.useRealTimers()
+  })
+
   it('浏览器直访时退化为 Release 下载', async () => {
     nativeEnv(false)
     api.mockResolvedValue(updateState())
