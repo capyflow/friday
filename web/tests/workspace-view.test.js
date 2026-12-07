@@ -2133,4 +2133,24 @@ describe('会话状态带与轮次终态', () => {
     expect(wrapper.find('.ag-statusbar').exists()).toBe(false)
     expect(wrapper.findAll('.ag-item .ss-badge')).toHaveLength(0)
   })
+
+  it('打开过失败会话后，工作区分组头的「N 失败」跟着消掉', async () => {
+    // 失败的那条排在组里第二个（最近活动更早）：map(statusFor) 会把下标 1 当成
+    // ignoreSeen 传进去，汇总于是永远忽略「已确认的末轮」，芯片赖着不走。
+    data.threads = [
+      copy(second),
+      { ...copy(thread), lastTurn: { status: 'error', at: '2026-10-17T10:01:00Z', error: '连接超时' } },
+    ]
+    await show()
+    await wrapper.get('.ws-head').trigger('click') // 收起：分组头才显示汇总
+    await flushPromises()
+    expect(wrapper.get('.ws-fail').text()).toContain('1 失败')
+
+    await wrapper.get('.ws-head').trigger('click') // 展开
+    await flushPromises()
+    await pickSession('第一件事')                  // 打开失败的那条 → 末轮算已确认
+    await wrapper.get('.ws-head').trigger('click') // 再收起
+    await flushPromises()
+    expect(wrapper.find('.ws-fail').exists()).toBe(false)
+  })
 })

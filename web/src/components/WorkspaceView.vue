@@ -247,7 +247,9 @@ function statusFor(t, ignoreSeen = false) {
   })
 }
 // 分组头/导航角标的汇总：同一会话只按最高优先级的那个状态计一次。
-function wsSummary(id) { return summarize(wsThreadsWithOrder(id).map(statusFor)) }
+// 必须包一层箭头函数：map 会把下标当第二个参数传进去，正好落到 statusFor 的
+// ignoreSeen 上——第 2 条起的会话都忽略「已确认的末轮」，分组头的失败/停止就永远不消。
+function wsSummary(id) { return summarize(wsThreadsWithOrder(id).map(t => statusFor(t))) }
 // 会话头不按「已确认」收起终态：用户正看着这一轮，失败/停止正是他要的信息，
 // 旁边还带着重试。列表行才需要「打开过就不亮」。
 const curStatus = computed(() => (current.value ? statusFor(current.value, true) : null))
