@@ -372,10 +372,10 @@ html[data-shell="desktop"] #chatHead { padding-top: 8px; padding-bottom: 8px; }
             transition: background var(--tr), color var(--tr); }
 .nav-item:hover { background: var(--bg-subtle); color: var(--fg); }
 .nav-unread { padding:1px 6px; border-radius:999px; background:var(--accent-subtle); color:var(--accent-fg); font-size:12px; }
-/* 等你处理：琥珀角标；执行中：一颗会呼吸的绿点（数字留给"要你动手"的事） */
+/* 等你处理：琥珀角标；执行中：一颗会呼吸的蓝点（数字留给"要你动手"的事） */
 .nav-wait { background: rgba(245, 158, 11, .16); color: #B45309; font-weight: 600; }
 html[data-theme="dark"] .nav-wait { color: #FBBF24; }
-.nav-run-dot { width: 7px; height: 7px; border-radius: 50%; background: #16A34A;
+.nav-run-dot { width: 7px; height: 7px; border-radius: 50%; background: #2563EB;
   margin-left: auto; animation: cap-pulse 1.6s ease-in-out infinite; }
 .nav-item.active { background: var(--bg-subtle); color: var(--fg); font-weight: 600; }
 html[data-theme="dark"] .nav-item.active { background: rgba(255,255,255,.08); color: #fff; }
@@ -845,13 +845,13 @@ html[data-theme="dark"] .paused-chip { background: rgba(245,158,11,.16); color: 
                                        border-color: rgba(245,158,11,.35); }
 
 /* 排队态：这一轮还没开跑（同一会话另一端正在生成），标出排队位次。
-   用中性蓝而不是警告橙——排队是正常状态，不是错误。 */
+   用橙色与「执行中」的蓝区分：排队是在等，不是没生效。 */
 .queued-chip { display: inline-flex; align-items: center; gap: 5px; margin-top: 8px;
                padding: 3px 10px; border-radius: 999px; font-size: 12px;
-               background: rgba(59,130,246,.12); color: #1D4ED8;
-               border: 1px solid rgba(59,130,246,.28); }
-html[data-theme="dark"] .queued-chip { background: rgba(59,130,246,.16); color: #93C5FD;
-                                       border-color: rgba(59,130,246,.34); }
+               background: rgba(234,88,12,.1); color: #C2410C;
+               border: 1px solid rgba(234,88,12,.28); }
+html[data-theme="dark"] .queued-chip { background: rgba(251,146,60,.14); color: #FB923C;
+                                       border-color: rgba(251,146,60,.32); }
 
 /* 另一端发来的消息：在气泡上方标出来源设备，用户才知道对面有人在用。 */
 .remote-tag { font-size: 11.5px; opacity: .6; margin-bottom: 4px; }
@@ -866,24 +866,26 @@ html[data-theme="dark"] .queued-chip { background: rgba(59,130,246,.16); color: 
 }
 .ss-badge .ss-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .ss-badge .ss-time { font-variant-numeric: tabular-nums; opacity: .8; }
-.ss-badge.st-run { color: #16A34A; background: rgba(22, 163, 74, .1); }
+.ss-badge.st-run { color: #2563EB; background: rgba(37, 99, 235, .1); }
 .ss-badge.st-run .ss-dot {
-  width: 9px; height: 9px; background: transparent; border: 2px solid rgba(22, 163, 74, .28);
-  border-top-color: #16A34A; animation: ss-spin .9s linear infinite;
+  width: 9px; height: 9px; background: transparent; border: 2px solid rgba(37, 99, 235, .28);
+  border-top-color: #2563EB; animation: ss-spin .9s linear infinite;
 }
+.ss-badge.st-queue { color: #EA580C; background: rgba(234, 88, 12, .1); }
+.ss-badge.st-ok { color: #16A34A; background: rgba(22, 163, 74, .1); }
 .ss-badge.st-wait { color: #B45309; background: rgba(245, 158, 11, .14); }
 .ss-badge.st-wait .ss-dot { animation: cap-pulse 1.6s ease-in-out infinite; }
 .ss-badge.st-bad { color: #DC2626; background: rgba(239, 68, 68, .1); }
 .ss-badge.st-bad .ss-dot { border-radius: 2px; }
 .ss-badge.st-warn { color: #B45309; background: rgba(245, 158, 11, .12); }
 .ss-badge.st-warn .ss-dot { border-radius: 1px; height: 8px; width: 3px; }
-.ss-badge.st-info { color: #2563EB; background: rgba(37, 99, 235, .1); }
-html[data-theme="dark"] .ss-badge.st-run { color: #4ADE80; background: rgba(74, 222, 128, .12); }
-html[data-theme="dark"] .ss-badge.st-run .ss-dot { border-color: rgba(74, 222, 128, .3); border-top-color: #4ADE80; }
+html[data-theme="dark"] .ss-badge.st-run { color: #93C5FD; background: rgba(147, 197, 253, .12); }
+html[data-theme="dark"] .ss-badge.st-run .ss-dot { border-color: rgba(147, 197, 253, .3); border-top-color: #93C5FD; }
+html[data-theme="dark"] .ss-badge.st-queue { color: #FB923C; background: rgba(251, 146, 60, .12); }
+html[data-theme="dark"] .ss-badge.st-ok { color: #4ADE80; background: rgba(74, 222, 128, .12); }
 html[data-theme="dark"] .ss-badge.st-wait { color: #FBBF24; background: rgba(251, 191, 36, .14); }
 html[data-theme="dark"] .ss-badge.st-warn { color: #FBBF24; background: rgba(251, 191, 36, .12); }
 html[data-theme="dark"] .ss-badge.st-bad { color: #F87171; background: rgba(248, 113, 113, .12); }
-html[data-theme="dark"] .ss-badge.st-info { color: #93C5FD; background: rgba(147, 197, 253, .12); }
 @keyframes ss-spin { to { transform: rotate(360deg); } }
 
 
@@ -1615,12 +1617,14 @@ html[data-theme="dark"] .ag-dir-show.active { background: rgba(255, 255, 255, .0
 html[data-theme="dark"] .ag-state.warn { color: #FBBF24; }
 .ag-state.bad { color: #DC2626; background: rgba(239, 68, 68, .1); }
 /* 后台生成中的会话标记（切到别的对话不打断它，回来看实时输出） */
-.ag-gen { flex: none; font-size: 11px; line-height: 1; color: #16A34A;
-          background: rgba(22, 163, 74, .1); padding: 4px 7px; border-radius: 999px;
+.ag-gen { flex: none; font-size: 11px; line-height: 1; color: #2563EB;
+          background: rgba(37, 99, 235, .1); padding: 4px 7px; border-radius: 999px;
           animation: cap-pulse 1.6s ease-in-out infinite; }
+html[data-theme="dark"] .ag-gen { color: #93C5FD; }
 /* 未读：上次打开之后这条（组）会话又有新动静 */
-.ws-unread { flex: none; font-size: 11px; line-height: 1; color: #2563EB;
-             background: rgba(37, 99, 235, .1); padding: 4px 7px; border-radius: 999px; }
+.ws-unread { flex: none; font-size: 11px; line-height: 1; color: #16A34A;
+             background: rgba(22, 163, 74, .1); padding: 4px 7px; border-radius: 999px; }
+html[data-theme="dark"] .ws-unread { color: #4ADE80; }
 /* 分组头的待处理/失败汇总（与单条会话的状态胶囊同色系） */
 .ws-wait { flex: none; font-size: 11px; line-height: 1; color: #B45309;
            background: rgba(245, 158, 11, .14); padding: 4px 7px; border-radius: 999px; }
@@ -1678,7 +1682,9 @@ html[data-theme="dark"] .qbar-head .ib-btn.sm[aria-pressed="true"] { color: #FBB
   text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .ag-statusbar.st-bad { background: rgba(239, 68, 68, .08); }
 .ag-statusbar.st-wait { background: rgba(245, 158, 11, .1); }
-.ag-statusbar.st-run { background: rgba(22, 163, 74, .07); }
+.ag-statusbar.st-run { background: rgba(37, 99, 235, .07); }
+.ag-statusbar.st-queue { background: rgba(234, 88, 12, .07); }
+.ag-statusbar.st-ok { background: rgba(22, 163, 74, .07); }
 .ag-statusbar .btn { flex: none; }
 .ag-scroller { flex: 1; overflow-y: auto; padding: 20px 18px 8px; }
 .ag-note { text-align: center; color: var(--faint-fg); font-size: 12px; margin: 6px 0; }

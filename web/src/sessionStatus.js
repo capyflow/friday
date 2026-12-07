@@ -26,8 +26,8 @@ const TONE = {
   running: 'run',
   failed: 'bad',
   stopped: 'warn',
-  queued: 'info',
-  fresh: 'info',
+  queued: 'queue',
+  fresh: 'ok',
   idle: 'idle',
 }
 
