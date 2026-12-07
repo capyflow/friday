@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application'
 }
 
+// 版本由构建命令注入（见 android/build.sh）：发布包必须与桌面端、latest.json 同口径。
+// 直接用 Android Studio 构建时退回 0.0.0 / 1，避免忘记传参导致版本号不动。
+def appVersionName = project.findProperty('appVersionName') ?: '0.0.0'
+def appVersionCode = (project.findProperty('appVersionCode') ?: '1').toInteger()
+
 android {
     namespace 'com.capyflow.friday.mobile'
     compileSdk 35
@@ -10,8 +15,8 @@ android {
         applicationId 'com.capyflow.friday.mobile'
         minSdk 26      // Android 8.0+：目标用户的三星机与主流设备覆盖
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode appVersionCode
+        versionName appVersionName
     }
 
     buildTypes {

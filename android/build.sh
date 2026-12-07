@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 # 构建 Friday Mobile APK（debug 签名，自用分发）。
-# 用法：android/build.sh   （产物 android/friday-mobile.apk）
+# 用法：android/build.sh v0.7.8   （缺省取最近 tag；产物 android/Friday-mobile-v<ver>.apk）
 set -euo pipefail
 cd "$(dirname "$0")"
+
+VER="${1:-}"
+if [ -z "$VER" ]; then
+  VER="$(git -C .. describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)"
+fi
+VER="${VER#v}"
+if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "版本号不合法：${VER:-<空>}（示例：android/build.sh v0.7.8）" >&2
+  exit 1
+fi
+# 与 scripts/release-manifest.py 同规则：major*10000 + minor*100 + patch。
+VER_CODE="$(awk -F. '{printf "%d", $1*10000+$2*100+$3}' <<< "$VER")"
 
 echo "==> [1/4] 环境检测"
 
@@ -44,10 +56,12 @@ if [ -z "$GRADLE_BIN" ]; then
 fi
 echo "gradle=$($GRADLE_BIN --version | awk '/Gradle:/{print $2}' | head -1 || echo 8.9)"
 
-echo "==> [3/4] assembleDebug（首次联网拉依赖，需几分钟）"
-"$GRADLE_BIN" assembleDebug --no-daemon -q
+echo "==> [3/4] assembleDebug（首次联网拉依赖，需几分钟；versionName=$VER code=${VER_CODE}）"
+"$GRADLE_BIN" -PappVersionName="$VER" -PappVersionCode="$VER_CODE" \
+  assembleDebug --no-daemon -q
 
 echo "==> [4/4] 产物"
+cp app/build/outputs/apk/debug/app-debug.apk "Friday-mobile-v$VER.apk"
 cp app/build/outputs/apk/debug/app-debug.apk friday-mobile.apk
-ls -lh friday-mobile.apk
+ls -lh "Friday-mobile-v$VER.apk" friday-mobile.apk
 echo "安装到已连手机：adb install -r android/friday-mobile.apk"

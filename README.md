@@ -310,8 +310,9 @@ admin:
 > 电池供电时机器不再 1 分钟就进睡眠（否则手机随即断连）。只拦空闲休眠，
 > 用户主动合盖/关机仍照常生效。
 
-**打包 APP（Android）**：`android/build.sh` 产出 `android/friday-mobile.apk`
-（debug 签名，自用分发）。壳 = 极薄 WebView 加载 `/mobile`，
+**打包 APP（Android）**：`android/build.sh vX.Y.Z` 产出
+`android/Friday-mobile-vX.Y.Z.apk`（同时留一份 `friday-mobile.apk` 方便 adb；
+debug 签名，自用分发）。壳 = 极薄 WebView 加载 `/mobile`，
 比浏览器多两件事：**登录页记住服务端地址**（输一次 `电脑IP:45679` 即可）与
 **证书指纹信任**（TOFU：首次连接展示 SHA-256 指纹确认一次，免装系统 CA）。
 扫码配对同样支持——扫电脑端二维码时证书指纹随码校验，全自动。指纹随证书

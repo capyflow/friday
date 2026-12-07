@@ -27,8 +27,13 @@
 
 发版 = 打纯 `vX.Y.Z` tag（**不要** `desktop-v` 前缀，tauri.conf 按非 semver 解析会报错）
 → `desktop/scripts/build-release.sh --version vX.Y.Z --skip-icon`
-→ `android/build.sh`
-→ `gh release create vX.Y.Z` 带三个资产：dmg + `.dmg.sha256` + apk。
+→ `android/build.sh vX.Y.Z`（产物 `Friday-mobile-vX.Y.Z.apk`）
+→ `python3 scripts/release-manifest.py vX.Y.Z --dmg … --apk … --notes-file … --out dist/latest.json`
+→ `gh release create vX.Y.Z --draft` 带四个资产：dmg + `.dmg.sha256` + apk + `latest.json`，
+传齐后 `gh release edit vX.Y.Z --draft=false`。
+
+`latest.json` 是应用内更新的入口（`docs/APP-UPDATE.md`）：先传资产、再发布，避免客户端
+读到「有清单没包」；换 S3/对象存储时同一份清单加 `--base-url` 即可，客户端不用改。
 
 ## 其他约定
 
