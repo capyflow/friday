@@ -861,7 +861,11 @@ onMounted(load)
                     :aria-busy="isPending(catalogByAgent[a.name]?.id)"
                     @click="installAgent(catalogByAgent[a.name])">{{ pendingLabel(catalogByAgent[a.name]?.id, '更新中…') || '更新' }}</button>
             <span v-else-if="a.version" class="acp-plate-latest">已是最新</span>
-            <button class="btn sm" type="button" @click="probeAuth(a)">登录</button>
+            <!-- 已登录的 agent 不再露「登录」：下面徽章已经是绿色的「已登录」，
+                 再摆一个按钮只会让人以为还要登一次。要重新登录/换账号时点「⋯」
+                 展开，展开区的「认证」照样能重新探测并打开认证面板。 -->
+            <button v-if="statusOf(a).state !== 'logged_in'" class="btn sm" type="button"
+                    @click="probeAuth(a)">登录</button>
             <button class="btn sm" type="button" :disabled="a.testing || !a.name" @click="test(a)">{{ a.testing ? '测试中…' : '测试' }}</button>
             <button class="btn sm" type="button" :aria-expanded="a.open ? 'true' : 'false'"
                     :aria-controls="`acp-agent-body-${i}`" @click="toggleAgent(a)">⋯</button>
