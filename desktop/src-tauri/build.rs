@@ -14,6 +14,7 @@ fn main() {
             "pick_data_dir_dialog",
             "apply_data_dir",
             "open_url",
+            "install_update",
         ]),
     ))
     .expect("无法生成桌面权限清单");

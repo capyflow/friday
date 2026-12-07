@@ -19,6 +19,7 @@
     "allow-kernel-state",
     "allow-pick-data-dir-dialog",
     "allow-apply-data-dir",
-    "allow-open-url"
+    "allow-open-url",
+    "allow-install-update"
   ]
 }

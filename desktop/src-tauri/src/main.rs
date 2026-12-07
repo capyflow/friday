@@ -652,6 +652,138 @@ fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| format!("打开浏览器失败：{e}"))
 }
 
+/// 安装已下载的更新：校验来源、摘要与路径后，把随包脚本复制到数据目录并拉起，
+/// 然后退出应用；脚本等进程结束后挂载 dmg、备份旧包、替换、校验、重开。
+///
+/// 只允许主窗口的内核页面调用（check_kernel_window）；安装包必须在数据目录
+/// updates/ 下，且 sha256 与内核下载时记录的一致。
+#[tauri::command]
+fn install_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    version: String,
+    dmg_path: String,
+    sha256: String,
+) -> Result<(), String> {
+    check_kernel_window(&app, &window)?;
+    install_update_inner(&app, &version, &dmg_path, &sha256)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_update_inner(
+    _app: &tauri::AppHandle,
+    _version: &str,
+    _dmg_path: &str,
+    _sha256: &str,
+) -> Result<(), String> {
+    Err("当前平台暂不支持应用内安装".into())
+}
+
+#[cfg(target_os = "macos")]
+fn install_update_inner(
+    app: &tauri::AppHandle,
+    version: &str,
+    dmg_path: &str,
+    want_sha: &str,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("版本号格式不正确".into());
+    }
+    if want_sha.len() != 64 || !want_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包摘要格式不正确".into());
+    }
+
+    let data_dir = app.state::<Kernel>().data_dir();
+    let updates = data_dir.join("updates");
+    std::fs::create_dir_all(&updates).map_err(|e| format!("创建更新目录失败：{e}"))?;
+    let updates_canon = std::fs::canonicalize(&updates)
+        .map_err(|e| format!("定位更新目录失败：{e}"))?;
+    let dmg = std::fs::canonicalize(dmg_path.trim())
+        .map_err(|e| format!("安装包不存在或不可读：{e}"))?;
+    if !dmg.starts_with(&updates_canon) {
+        return Err("安装包不在更新目录内".into());
+    }
+    if !dmg
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("dmg"))
+        .unwrap_or(false)
+    {
+        return Err("安装包必须是 dmg".into());
+    }
+
+    let mut file = std::fs::File::open(&dmg).map_err(|e| format!("读取安装包失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| format!("校验安装包失败：{e}"))?;
+    let got: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !got.eq_ignore_ascii_case(want_sha) {
+        return Err("安装包校验失败".into());
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("定位当前应用失败：{e}"))?;
+    let bundle = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+        .ok_or("当前不是从 .app 运行，无法自动更新")?;
+    if !bundle.join("Contents/Info.plist").is_file() {
+        return Err("当前应用包结构不完整".into());
+    }
+    let bundle_text = bundle.to_string_lossy();
+    if bundle_text.contains("AppTranslocation") || bundle.starts_with("/Volumes") {
+        return Err("请先把 Friday 拖到「应用程序」文件夹后再更新".into());
+    }
+    let parent = bundle.parent().ok_or("无法定位应用所在目录")?;
+    let probe = parent.join(".friday-update-probe");
+    if let Err(e) = std::fs::write(&probe, b"") {
+        return Err(format!("没有权限写入 {}：{e}", parent.display()));
+    }
+    let _ = std::fs::remove_file(&probe);
+
+    let resource = app
+        .path()
+        .resource_dir()
+        .map_err(|e| format!("定位安装脚本失败：{e}"))?
+        .join("resources/install-update.sh");
+    if !resource.is_file() {
+        return Err("安装脚本缺失，请重新安装应用".into());
+    }
+    let script = updates.join(format!("install-{version}.sh"));
+    std::fs::copy(&resource, &script).map_err(|e| format!("复制安装脚本失败：{e}"))?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置安装脚本权限失败：{e}"))?;
+
+    let backup = updates.join("backup");
+    std::fs::create_dir_all(&backup).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    let log = updates.join(format!("install-{version}.log"));
+
+    std::process::Command::new("/bin/sh")
+        .arg(&script)
+        .arg(bundle)
+        .arg(&dmg)
+        .arg(format!("v{version}"))
+        .arg(&backup)
+        .arg(&log)
+        .arg(std::process::id().to_string())
+        .spawn()
+        .map_err(|e| format!("启动安装脚本失败：{e}"))?;
+
+    app.exit(0);
+    Ok(())
+}
+
 /// 内核状态快照：占位页主动查询用（防"就绪事件早于页面监听注册"的竞态）。
 /// needs_dir_setup/dataDir 供首装向导决定进入哪个页面。
 #[derive(serde::Serialize)]
@@ -946,6 +1078,7 @@ fn main() {
             pick_data_dir_dialog,
             apply_data_dir,
             open_url,
+            install_update,
             tray_status
         ])
         .build(tauri::generate_context!())

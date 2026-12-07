@@ -1,22 +1,60 @@
 <script setup>
 // 检查更新弹窗：由 macOS 应用菜单「检查更新…」经 Tauri 事件唤起（main.rs 发
-// check-update）。检查与下载都在内核，这里只负责展示结果；安装入口等桌面壳
-// 的替换脚本就绪后再接。
+// check-update）。检查、下载与校验都在内核；下载完成后由壳的 install_update
+// 拉起替换脚本并退出应用，脚本负责备份/替换/失败回滚/重新打开。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { openExternal } from '../open-url.js'
 import { store } from '../store.js'
+import { hasNative } from '../tauri.js'
 
 const open = ref(false)
 const busy = ref(false)
+const installing = ref(false)
 const state = ref(null)
 const error = ref('')
+const desktop = ref(hasNative())
 let unlisten = null
+let poll = null
 
-const sizeText = computed(() => {
-  const n = state.value?.asset?.size
-  return n ? (n / 1024 / 1024).toFixed(1) + ' MB' : ''
+function fmtBytes(n) {
+  if (!n) return '0 MB'
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB'
+  return Math.round(n / 1024) + ' KB'
+}
+
+const sizeText = computed(() => fmtBytes(state.value?.asset?.size))
+const downloading = computed(() => state.value?.download?.state === 'downloading')
+const ready = computed(() => state.value?.download?.state === 'ready')
+const pct = computed(() => {
+  const total = state.value?.download?.total || state.value?.asset?.size || 0
+  const got = state.value?.download?.received || 0
+  return total > 0 ? Math.min(100, Math.round((got / total) * 100)) : 0
 })
+const receivedText = computed(() => fmtBytes(state.value?.download?.received))
+const totalText = computed(() => fmtBytes(state.value?.download?.total || state.value?.asset?.size))
+
+function stopPoll() {
+  if (poll) { clearInterval(poll); poll = null }
+}
+
+function startPoll() {
+  if (poll) return
+  poll = setInterval(refresh, 500)
+}
+
+async function refresh() {
+  try {
+    const st = await api('GET', '/api/update')
+    state.value = st
+    if (st.download?.state !== 'downloading') stopPoll()
+  } catch { /* 网络抖动保留上次快照 */ }
+}
+
+function syncPoll() {
+  if (state.value?.download?.state === 'downloading') startPoll()
+  else stopPoll()
+}
 
 async function check() {
   open.value = true
@@ -32,15 +70,57 @@ async function check() {
     if (state.value?.error && state.value?.available == null && !state.value?.latest) {
       error.value = state.value.error
     }
+    syncPoll()
   } catch (e) {
     state.value = null
     error.value = e.message || String(e)
+    stopPoll()
   } finally {
     busy.value = false
   }
 }
 
-function close() { open.value = false }
+async function startDownload() {
+  error.value = ''
+  try {
+    const d = await api('POST', '/api/update/download')
+    state.value = { ...state.value, download: d }
+    if (d.state === 'error') {
+      error.value = d.error || '下载更新失败'
+      stopPoll()
+      return
+    }
+    if (d.state === 'downloading') startPoll()
+  } catch (e) {
+    error.value = e.message || String(e)
+  }
+}
+
+async function install() {
+  if (!desktop.value) { openDownload(); return }
+  if (!ready.value) return
+  error.value = ''
+  installing.value = true
+  const started = Date.now()
+  try {
+    await window.__TAURI__.core.invoke('install_update', {
+      version: state.value.latest,
+      dmgPath: state.value.download.path,
+      sha256: state.value.asset.sha256,
+    })
+  } catch (e) {
+    // 应用正在退出时 invoke 会断连；只有很快返回的错误才真的是启动失败。
+    if (Date.now() - started < 2000) {
+      installing.value = false
+      error.value = '启动安装失败：' + (e?.message || e)
+    }
+  }
+}
+
+function close() {
+  open.value = false
+  stopPoll()
+}
 
 function openDownload() {
   const url = state.value?.notesUrl || state.value?.asset?.url
@@ -61,6 +141,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
+  stopPoll()
   if (unlisten) unlisten()
 })
 </script>
@@ -92,6 +173,21 @@ onBeforeUnmount(() => {
               <p v-else-if="state.latest">最新版本 <b>v{{ state.latest }}</b>，当前版本无法比较。</p>
               <p v-if="state.error" class="up-err">{{ state.error }}</p>
               <p v-if="state.stale" class="meta">网络检查失败，以上是上次缓存的结果。</p>
+
+              <div v-if="state.available === true" class="up-progress">
+                <template v-if="installing">
+                  <p class="meta">正在退出并安装，应用会自动重新打开…</p>
+                </template>
+                <template v-else-if="downloading">
+                  <div class="up-bar" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
+                    <i :style="{ width: pct + '%' }"></i>
+                  </div>
+                  <p class="meta">正在下载 {{ receivedText }} / {{ totalText }}（{{ pct }}%）</p>
+                </template>
+                <template v-else-if="ready">
+                  <p class="meta">更新包已下载并校验（{{ sizeText }}），重启后自动替换。</p>
+                </template>
+              </div>
             </template>
             <pre v-if="state.notes && state.available !== false" class="up-notes">{{ state.notes }}</pre>
           </template>
@@ -99,11 +195,19 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="update-actions">
-        <button class="btn" type="button" :disabled="busy" @click="check">重新检查</button>
-        <button v-if="state?.available === true" class="btn primary" type="button" @click="openDownload">
-          前往 Release 下载
-        </button>
-        <button v-else class="btn primary" type="button" @click="close">关闭</button>
+        <template v-if="state?.available === true">
+          <button v-if="downloading" class="btn" type="button" disabled>下载中 {{ pct }}%</button>
+          <button v-else-if="ready" class="btn primary" type="button" :disabled="installing" @click="install">
+            {{ installing ? '正在退出并安装…' : '重启并更新' }}
+          </button>
+          <button v-else-if="desktop" class="btn primary" type="button" @click="startDownload">下载更新</button>
+          <button v-else class="btn primary" type="button" @click="openDownload">前往 Release 下载</button>
+          <button class="btn" type="button" :disabled="installing" @click="close">稍后</button>
+        </template>
+        <template v-else>
+          <button class="btn" type="button" :disabled="busy" @click="check">重新检查</button>
+          <button class="btn primary" type="button" @click="close">关闭</button>
+        </template>
       </div>
     </div>
   </div>

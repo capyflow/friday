@@ -15,6 +15,7 @@ tauri-plugin-notification = "2"         # 用户授权后的系统提醒
 notify-rust = "4"                       # 非 macOS 同步派发结果，避免 prepared 被误算送达
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"                           # install_update 二次校验安装包摘要
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

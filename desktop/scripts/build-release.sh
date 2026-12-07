@@ -135,7 +135,8 @@ ls -lh "$TAURI_DIR/binaries/$BIN_NAME" | awk '{print "  " $5 "  " $9}'
 # ---- 5. 随包资源：首启播种用 config.yaml.example ----
 mkdir -p "$TAURI_DIR/resources"
 cp "$REPO_ROOT/config.yaml.example" "$TAURI_DIR/resources/config.yaml.example"
-echo "资源已就位：resources/config.yaml.example"
+cp "$SCRIPT_DIR/install-update.sh" "$TAURI_DIR/resources/install-update.sh"
+echo "资源已就位：resources/config.yaml.example / resources/install-update.sh"
 
 if [ "$SIDECAR_ONLY" = 1 ]; then
   step "sidecar 就绪（--sidecar-only）：$TAURI_DIR/binaries/$BIN_NAME"

@@ -1,8 +1,7 @@
 # 双端应用更新方案（更新源可插拔）
 
-> 状态：设计稿；**发布清单脚本、安卓版本注入与 P1 内核更新服务已实现**
-> （`scripts/release-manifest.py`、`/api/update`、`/api/update/download`），
-> 桌面安装器、安卓安装桥与界面待做。目标：桌面端（Tauri + Go
+> 状态：设计稿；**桌面端已闭环**（发布清单、内核检查/下载、应用菜单入口、下载进度、
+> 自动替换与失败回滚）。安卓安装桥与移动端更新入口待做。目标：桌面端（Tauri + Go
 > 内核，macOS）与 Android 壳都能在应用内检查、下载、安装新版本；更新源做成 Provider，
 > 当前托管在 GitHub Release，后续换 S3/对象存储只改配置，不改客户端。
 
@@ -286,7 +285,8 @@ Rust 命令只做四件事：
 
 ### 6.3 脚本状态机
 
-脚本随包放在 `desktop/src-tauri/resources/install-update.sh`，构建时进 `.app`；运行时先复制
+脚本源文件在 `desktop/scripts/install-update.sh`，`build-release.sh` 复制到
+`src-tauri/resources/` 后随包进 `.app`；运行时先复制
 到数据目录再执行，避免「脚本自己所在的 bundle 被移动」导致 shell 读不到后续行。
 
 ```sh
@@ -458,7 +458,7 @@ sha256 与实际上传文件一致**（脚本已算，人工抽查一次）。
   平台缺失、非 https 拒绝；
 - 验收：`curl` 能拿到真实 Release 的清单；用本地 HTTP 清单跑通下载与校验。
 
-**P2 桌面安装（先做 UI + 脚本，风险最高，单独验收）**
+**P2 桌面安装（已完成：下载进度 + 替换脚本 + 回滚）**
 
 - `resources/install-update.sh`；`tauri.conf.json` 的 `resources` 加一项；
 - Rust `install_update` 命令 + capabilities 权限；

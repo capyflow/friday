@@ -43,7 +43,8 @@
       "binaries/friday"
     ],
     "resources": [
-      "resources/config.yaml.example"
+      "resources/config.yaml.example",
+      "resources/install-update.sh"
     ],
     "macOS": {
       "signingIdentity": "-"

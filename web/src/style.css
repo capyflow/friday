@@ -1155,6 +1155,11 @@ html[data-theme="dark"] .update-dialog {
   white-space: pre-wrap; word-break: break-word;
   font-family: inherit; font-size: 12.5px; line-height: 1.7; color: var(--muted-fg);
   background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.up-progress { margin-top: 12px; }
+.up-bar { height: 6px; border-radius: 999px; overflow: hidden; background: var(--bg-muted); }
+.up-bar i { display: block; height: 100%; background: var(--accent, #2563EB);
+  border-radius: inherit; transition: width .2s ease; }
+.up-progress .meta { margin: 8px 0 0; }
 .update-actions { display: flex; justify-content: flex-end; gap: 10px;
   padding: 12px 20px 16px; border-top: 1px solid var(--border); }
 .update-actions .btn { width: auto; }

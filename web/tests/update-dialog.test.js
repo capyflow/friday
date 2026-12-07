@@ -8,58 +8,106 @@ vi.mock('../src/api.js', () => ({ api: vi.fn() }))
 
 // 应用菜单 → 壳 emit('check-update') → 弹窗调 /api/update：这条链路两头都是字符串
 // 契约，任何一头改名都不该静默失效。
-describe('检查更新弹窗', () => {
-  let listener = null
+function nativeEnv(withCore = true) {
+  const invoke = vi.fn(async () => {})
+  window.__TAURI__ = {
+    event: {
+      listen: vi.fn(async (name, cb) => {
+        window.__listen = name === 'check-update' ? cb : null
+        return () => {}
+      }),
+    },
+  }
+  if (withCore) window.__TAURI__.core = { invoke }
+  return invoke
+}
 
+async function openDialog() {
+  const w = mount(UpdateDialog)
+  await flushPromises()
+  await window.__listen()
+  await flushPromises()
+  return w
+}
+
+function buttonByText(w, text) {
+  return w.findAll('button').find(b => b.text() === text)
+}
+
+const updateState = over => ({
+  current: '0.7.8',
+  latest: '0.7.9',
+  available: true,
+  notes: '修复了一些问题',
+  notesUrl: 'https://github.com/capyflow/friday/releases/tag/v0.7.9',
+  asset: {
+    name: 'Friday_0.7.9_aarch64.dmg',
+    size: 2 * 1024 * 1024,
+    sha256: 'a'.repeat(64),
+  },
+  download: { state: 'idle', received: 0, total: 2 * 1024 * 1024 },
+  ...over,
+})
+
+describe('检查更新弹窗', () => {
   beforeEach(() => {
     api.mockReset()
-    listener = null
-    window.__TAURI__ = {
-      event: {
-        listen: vi.fn(async (name, cb) => {
-          listener = name === 'check-update' ? cb : null
-          return () => {}
-        }),
-      },
-    }
     store.loggedIn = true
+    delete window.__listen
   })
 
   afterEach(() => {
     delete window.__TAURI__
+    delete window.__listen
     store.loggedIn = false
   })
 
   it('菜单事件触发检查并展示新版本', async () => {
-    api.mockResolvedValue({
-      current: '0.7.8',
-      latest: '0.7.9',
-      available: true,
-      notes: '修复了一些问题',
-      notesUrl: 'https://github.com/capyflow/friday/releases/tag/v0.7.9',
-      asset: { name: 'Friday_0.7.9_aarch64.dmg', size: 2 * 1024 * 1024, sha256: 'x' },
-    })
-    const w = mount(UpdateDialog)
-    await flushPromises()
-    expect(listener).toBeTruthy()
-
-    await listener()
-    await flushPromises()
+    nativeEnv()
+    api.mockResolvedValue(updateState())
+    const w = await openDialog()
 
     expect(api).toHaveBeenCalledWith('GET', '/api/update?refresh=1')
     expect(w.text()).toContain('发现新版本')
     expect(w.text()).toContain('v0.7.9')
     expect(w.text()).toContain('2.0 MB')
     expect(w.text()).toContain('修复了一些问题')
-    expect(w.text()).toContain('前往 Release 下载')
+    expect(buttonByText(w, '下载更新')).toBeTruthy()
+  })
+
+  it('下载完成后点「重启并更新」交给壳安装', async () => {
+    const invoke = nativeEnv()
+    api.mockResolvedValue(updateState({
+      download: {
+        state: 'ready', received: 2 * 1024 * 1024, total: 2 * 1024 * 1024,
+        path: '/data/updates/0.7.9/Friday_0.7.9_aarch64.dmg',
+      },
+    }))
+    const w = await openDialog()
+    expect(w.text()).toContain('更新包已下载并校验')
+
+    await buttonByText(w, '重启并更新').trigger('click')
+    await flushPromises()
+
+    expect(invoke).toHaveBeenCalledWith('install_update', {
+      version: '0.7.9',
+      dmgPath: '/data/updates/0.7.9/Friday_0.7.9_aarch64.dmg',
+      sha256: 'a'.repeat(64),
+    })
+  })
+
+  it('浏览器直访时退化为 Release 下载', async () => {
+    nativeEnv(false)
+    api.mockResolvedValue(updateState())
+    const w = await openDialog()
+    expect(buttonByText(w, '前往 Release 下载')).toBeTruthy()
+    expect(buttonByText(w, '下载更新')).toBeUndefined()
   })
 
   it('未登录时只提示先登录，不发请求', async () => {
+    nativeEnv()
     store.loggedIn = false
-    const w = mount(UpdateDialog)
-    await flushPromises()
-    await listener()
-    await flushPromises()
+    const w = await openDialog()
 
     expect(api).not.toHaveBeenCalled()
     expect(w.text()).toContain('请先登录')
