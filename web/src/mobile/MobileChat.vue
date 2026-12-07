@@ -118,6 +118,11 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  // 订阅必须退：EventSource 不随组件销毁自己断，留下的连接会在内核与浏览器
+  // 同源连接池里各占一位（桌面端 WorkspaceView 同理，见 unsubscribeThread）。
+  // 漏掉的代价是隐性的——来回切几次标签，连接池被占满，历史请求再也发不出去，
+  // 界面就表现成「会话内容没了」。
+  if (unsub) { unsub.stop(); unsub = null }
   if (stopKeep) { stopKeep(); stopKeep = null }
   if (stopKb) { stopKb(); stopKb = null }
 })

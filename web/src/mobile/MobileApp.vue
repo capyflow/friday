@@ -22,6 +22,7 @@ import { watchKeyboard } from './keyboard.js'
 const phase = ref('boot')
 const bootErr = ref('')
 const tab = ref('chat') // chat | threads | notices
+const threadsRef = ref(null) // 工作区面板（保活后手动触发刷新，见下面的 watch）
 const openThread = ref(null) // 当前打开的智能体会话对象
 const filesOpen = ref(false) // 会话内「对话 ↔ 文件」切换
 const scanning = ref(false) // 扫码页开关（服务器不在线时换电脑用）
@@ -136,6 +137,12 @@ function openThreadFrom(t) {
   openThread.value = t
   filesOpen.value = false
 }
+
+// 标签面板保活后 onMounted 只跑一次：每次回到工作区刷一次列表，另一端新建/删除的
+// 会话才看得到（会话内那一份对话由它自己的事件订阅持续更新，不用重拉）。
+watch(tab, v => {
+  if (v === 'threads' && threadsRef.value) threadsRef.value.load?.()
+})
 </script>
 
 <template>
@@ -177,13 +184,16 @@ function openThreadFrom(t) {
       </header>
 
       <main class="m-body">
-        <!-- 对话：主会话（生活模式） -->
+        <!-- 三个标签都用 v-show 保活：切走再回来时会话内容、滚动位置、输入框
+             草稿与事件订阅都还在。原先工作区/通知用 v-if，来回切一次就整块销毁
+             重建——对话回来自动重拉历史（空窗期看着像内容丢了），旧订阅又没人
+             退，连接一位位占掉，最终连历史都拉不回来。 -->
         <MobileChat v-show="tab === 'chat'" kind="main" />
 
         <!-- 工作区：会话列表 ↔ 会话（对话 + 文件） -->
-        <template v-if="tab === 'threads'">
+        <div v-show="tab === 'threads'" class="m-fill">
           <div v-if="!openThread" class="m-fill">
-            <MobileThreads @open="openThreadFrom" />
+            <MobileThreads ref="threadsRef" @open="openThreadFrom" />
           </div>
           <div v-else class="m-fill m-thread">
             <div class="m-thread-head">
@@ -198,10 +208,10 @@ function openThreadFrom(t) {
             <MobileChat v-if="!filesOpen" kind="thread" :thread="openThread" />
             <MobileFiles v-else :thread="openThread" />
           </div>
-        </template>
+        </div>
 
         <!-- 通知 -->
-        <MobileNotifications v-if="tab === 'notices'" />
+        <MobileNotifications v-show="tab === 'notices'" />
       </main>
 
       <nav class="m-nav">

@@ -261,6 +261,9 @@ async function deleteProject() {
 }
 
 const shortPath = p => (p || '').replace(/^\/Users\/[^/]+/, '~')
+
+// 外壳把面板保活后不会再靠重建组件来刷新，回到标签时由它调用 load()。
+defineExpose({ load })
 </script>
 
 <template>

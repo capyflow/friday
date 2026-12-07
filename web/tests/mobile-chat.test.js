@@ -1,7 +1,6 @@
 // 移动端会话配置：模型 / 思考强度在输入框上方排成 chips，点开底部弹层切换。
 import { mount, flushPromises } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-
 const apiMock = vi.hoisted(() => vi.fn())
 const toastMock = vi.hoisted(() => vi.fn())
 vi.mock('../src/api.js', () => ({ api: apiMock }))
@@ -74,5 +73,37 @@ describe('移动端会话配置', () => {
     expect(w.find('.m-cap-row').exists()).toBe(false)
     expect(apiMock).not.toHaveBeenCalledWith('GET', '/api/acp/threads/t1/options')
     w.unmount()
+  })
+})
+
+// 事件订阅是 SSE 长连接：组件销毁时不停，连接就会一直占着（浏览器同源连接池只有
+// 几条）。移动端切标签会卸载对话组件，漏一次就是一条僵尸连接——切几次之后历史都
+// 拉不回来，界面表现为「会话内容丢失」。
+describe('事件订阅的生命周期', () => {
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url
+      this.closed = false
+      FakeEventSource.instances.push(this)
+    }
+    close() { this.closed = true }
+  }
+  FakeEventSource.instances = []
+
+  beforeEach(() => {
+    apiMock.mockReset()
+    toastMock.mockClear()
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource)
+  })
+
+  it('组件销毁时退掉事件流', async () => {
+    mockServer()
+    const w = await mountChat('main', null)
+    const es = FakeEventSource.instances.find(x => !x.closed)
+    expect(es).toBeTruthy()
+    expect(es.url).toContain('/api/events/stream?session=web')
+    w.unmount()
+    expect(es.closed).toBe(true)
   })
 })
