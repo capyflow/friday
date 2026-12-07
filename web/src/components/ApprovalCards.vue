@@ -8,6 +8,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { store, toast, setMode } from '../store.js'
+import { activity } from '../activity.js'
 
 const items = reactive([])
 const texts = reactive({})      // 问答卡的自由文本答案（按卡片 id 存）
@@ -94,6 +95,11 @@ async function poll() {
     if (disposed || current !== generation || !store.loggedIn) return
     const list = r.approvals || []
     items.splice(0, items.length, ...list.filter(it => !decided.has(it.id)))
+    // 导航角标/托盘即时跟上：审批一出现就能看到，不必等下一次会话列表刷新。
+    // 「同一会话多张卡只算一条会话」与服务端 summary 同口径。
+    const perThread = new Set()
+    for (const it of list) if (it.source === 'acp' && it.threadId) perThread.add(it.threadId)
+    activity.needsYou = perThread.size
   } catch { /* 静默：审批接口未启用等情况 */ }
   finally { if (current === generation) polling = false }
 }

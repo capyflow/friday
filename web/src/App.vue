@@ -18,6 +18,8 @@ import ApprovalCards from './components/ApprovalCards.vue'
 import SetupView from './components/SetupView.vue'
 import { startNotifications, stopNotifications } from './notifications.js'
 import { desktopInvoke, openExternal } from './open-url.js'
+import { activity } from './activity.js'
+import { nativeInvoke } from './tauri.js'
 
 // 运行状态 / 调用轨迹 / 记忆收进设置弹窗（运行观测、数据与系统），侧栏只留日常高频页。
 // modes 标出这一页在哪种使用模式下出现：「聊天」只在生活模式——工作模式里跟小五干活
@@ -33,6 +35,15 @@ const NAV = [
   { id: 'notifications', icon: 'i-bell', label: '通知', modes: ['life', 'work'] },
 ]
 const navItems = computed(() => NAV.filter(n => n.modes.includes(store.mode)))
+
+// 托盘：执行/待处理/失败数变化就推给桌面壳（浏览器直访自动 no-op）。
+// 数字来自 activity.js，与侧栏角标、列表同源。
+watch(() => [activity.running, activity.needsYou, activity.failed], () => {
+  if (!store.loggedIn) return
+  nativeInvoke('tray_status', {
+    running: activity.running, needsYou: activity.needsYou, failed: activity.failed,
+  })
+}, { immediate: true })
 
 // switchMode 切生活/工作模式：模式存本地（下次打开还在原来那侧）。当前页在新模式下
 // 不出现就落到那侧的主入口——生活落聊天，工作落工作区。
@@ -219,6 +230,10 @@ async function logout() {
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use :href="'#' + n.icon"/></svg>
           <span class="txt">{{ n.label }}</span>
+          <span v-if="n.id === 'agent' && activity.needsYou" class="nav-unread nav-wait"
+                :aria-label="activity.needsYou + ' 条会话在等你处理'" title="有会话在等你处理">{{ activity.needsYou }}</span>
+          <i v-else-if="n.id === 'agent' && activity.running" class="nav-run-dot"
+             :aria-label="activity.running + ' 条会话正在执行'" title="有会话正在执行"></i>
           <span v-if="n.id === 'notifications' && store.unread" class="nav-unread" :aria-label="store.unread + ' 条未读通知'">{{ store.unread }}</span>
         </button>
       </nav>

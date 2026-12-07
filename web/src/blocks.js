@@ -158,3 +158,20 @@ export function turnTotalText(t) {
   if (t.contextSize) s += ` · 上下文 ${fmtTokens(t.contextUsed || 0)}/${fmtTokens(t.contextSize)}`
   return t.ms ? `${s} · 耗时 ${(t.ms / 1000).toFixed(1)}s` : s
 }
+
+// 轮次终态的展示词：跑完以外的结束方式都要说清「为什么停的」。
+// 失败可能来自实时事件（bot.failed）或投影回放（turn.stopped === 'error'），
+// 两种来源在这里归一，页脚与状态带用同一份文案。
+const OUTCOME_LABEL = {
+  cancelled: '已停止',
+  max_tokens: '达到上限',
+  refusal: '模型拒绝',
+  interrupted: '异常中断',
+}
+export function turnOutcome(m) {
+  if (!m) return null
+  const stopped = (m.turn && m.turn.stopped) || ''
+  if (m.failed || stopped === 'error') return { tone: 'bad', label: '失败' }
+  if (!stopped || stopped === 'end_turn') return null
+  return { tone: 'warn', label: OUTCOME_LABEL[stopped] || stopped }
+}

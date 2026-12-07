@@ -59,6 +59,10 @@ type Chat struct {
 	// nil = 不装配（不广播，提交式接口仍可用，只是没有跨端同步）。
 	bus *eventbus.Bus
 
+	// notify 是系统提示桥（启动时注入一次）：主会话失败时弹一条，用户切到
+	// 别的窗口也不会完全错过。成功不弹——主会话就一条，人大多在页面上。
+	notify func(key, text string)
+
 	mu sync.Mutex
 	// runs 是进行中的对话：会话 key → 轮次 id → 执行句柄。
 	// 两级而不是一级，是因为一级会让并发请求互相覆盖——后发的顶掉先发的，
@@ -226,6 +230,13 @@ func (c *Chat) ResolveUpload(id string) (string, bool) {
 func (c *Chat) SetBus(bus *eventbus.Bus) {
 	c.mu.Lock()
 	c.bus = bus
+	c.mu.Unlock()
+}
+
+// SetNotifier 注入系统提示桥（启动时调用一次，随后只读）。
+func (c *Chat) SetNotifier(fn func(key, text string)) {
+	c.mu.Lock()
+	c.notify = fn
 	c.mu.Unlock()
 }
 
@@ -657,6 +668,14 @@ func (c *Chat) runTurn(key string, t *queuedTurn) {
 		// 那条提问。游标退回本轮开始前——宁可多补发这一轮的事件（提问那条会被去重），
 		// 也不能让提问凭空消失。
 		c.setCoveredSeq(key, base)
+		// 失败给一条系统提示：这一轮多半发生在用户切走之后，界面上只剩一段
+		// 「本轮失败」的 note，人不在页面上就完全错过了。key 按轮次幂等。
+		c.mu.Lock()
+		notify := c.notify
+		c.mu.Unlock()
+		if notify != nil {
+			notify("web:"+t.id+":error", "小五这一轮没答上来："+chatErrorMessage(err))
+		}
 		c.publish(key, eventbus.TypeTurnError, t.id, origin, map[string]any{
 			"error": chatErrorMessage(err),
 		})

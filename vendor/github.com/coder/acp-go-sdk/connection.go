@@ -467,6 +467,16 @@ func (c *Connection) shutdownReceive(cause error) {
 	// First, signal disconnect to callers waiting on responses.
 	c.cancel(cause)
 
+	// 连接断了，等通知水位的调用方（waitNotificationsUpTo）也必须立刻醒：
+	// 它们靠 notifyCond 等待，而 Broadcast 只在「通知处理完」或调用方 ctx 结束时
+	// 发生。这里的 ctx 是 WithoutCancel 的一轮（永不取消），剩下的通知若卡在某个
+	// handler 上，completedNotificationSeq 就不再前进——没有这次 Broadcast，等待
+	// 方会永久挂起（Friday 侧表现为「轮次永远 running、会话停在半截」）。
+	// friday vendor patch：断连时唤醒水位等待者。
+	c.notifyMu.Lock()
+	c.notifyCond.Broadcast()
+	c.notifyMu.Unlock()
+
 	// Then close the notification queue so already-received messages can drain.
 	// IMPORTANT: Do not block this receive goroutine waiting for the drain to complete;
 	// notification handlers may legitimately block until their context is canceled.
@@ -788,6 +798,7 @@ func (c *Connection) waitNotificationsUpTo(ctx context.Context, target uint64) e
 	go func() {
 		select {
 		case <-ctx.Done():
+		case <-c.Done(): // friday vendor patch：断连也要唤醒，见 shutdownReceive
 		case <-stopWake:
 			return
 		}
@@ -849,6 +860,7 @@ func (c *Connection) waitForNotificationDrain(target uint64, timeout time.Durati
 	go func() {
 		select {
 		case <-ctx.Done():
+		case <-c.Done(): // friday vendor patch：断连不必等满 drain 超时
 		case <-stopWake:
 			return
 		}

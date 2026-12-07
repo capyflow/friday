@@ -14,7 +14,7 @@ import { gsap, animate, bubbleIn, popIn } from '../anim.js'
 import { api, authFailed } from '../api.js'
 import { authHeaders, mediaURL } from '../auth.js'
 import { fmtTokens } from '../format.js'
-import { turnTotalText, answerText, pushText, histBlocks } from '../blocks.js'
+import { turnTotalText, answerText, pushText, histBlocks, turnOutcome } from '../blocks.js'
 import { feedRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
@@ -947,7 +947,11 @@ async function clearContext() {
               </div>
             <!-- 轮末：token/耗时汇总在左，复制正文在右（回复进行中不给复制，避免复制半截答案） -->
             <div v-if="m.turn || (!m.streaming && answerText(m.blocks))" class="turn-foot">
-              <div v-if="m.turn" class="turn-total">{{ turnTotalText(m.turn) }}</div>
+              <div class="turn-meta">
+                <span v-if="turnOutcome(m)" class="turn-outcome" :class="'st-' + turnOutcome(m).tone">{{ turnOutcome(m).label }}</span>
+                <span v-else-if="!m.streaming && i === messages.length - 1" class="turn-outcome st-ok">完成</span>
+                <span v-if="m.turn" class="turn-total">{{ turnTotalText(m.turn) }}</span>
+              </div>
               <div v-if="!m.streaming" class="msg-acts">
                 <CopyMessageButton :blocks="m.blocks" kind="answer" />
               </div>

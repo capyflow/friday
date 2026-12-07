@@ -656,6 +656,13 @@ func main() {
 		bus := eventbus.New(0, 0)
 		chat := web.New(brain, "uploads", cfg.PausedFile)
 		chat.SetBus(bus)
+		// 主会话失败也给一条系统提示：那一轮通常发生在用户切走之后，
+		// 界面上只有一句 note，人不在页面上就错过了。成功不弹（主会话就一条）。
+		chat.SetNotifier(func(key, text string) {
+			if _, err := notices.PostOnceFor(key, text, "", nil); err != nil {
+				log.Printf("[网页] 系统提示未落档: %v", err)
+			}
+		})
 		chat.EnablePlans(planPlanner, planRunner)
 		chat.EnableGoals(eng, func() (bool, string) { return guard.ProactiveAllowed("目标运行") })
 		current := cfg.Snapshot()

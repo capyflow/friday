@@ -10,13 +10,17 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { api, authFailed } from '../api.js'
 import { authHeaders, mediaURL } from '../auth.js'
 import { toast } from '../store.js'
-import { turnTotalText } from '../blocks.js'
+import { turnTotalText, turnOutcome } from '../blocks.js'
+import { statusOf } from '../sessionStatus.js'
+import SessionStatusBadge from '../components/SessionStatusBadge.vue'
 import { feedRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
 import { applyEvent } from '../turnevents.js'
 import TimelineBlocks from '../components/TimelineBlocks.vue'
 import { onKeyboard } from './keyboard.js'
+import { approvalsFor } from '../approvals.js'
+import MobileApprovalCard from './MobileApprovalCard.vue'
 
 const props = defineProps({
   kind: { type: String, required: true }, // 'main'（生活模式）| 'thread'（智能体）
@@ -42,9 +46,41 @@ let loadGen = 0
 let unsub = null            // 事件订阅句柄
 const sinceSeq = ref(0)     // 投影覆盖到的事件序号：订阅从它之后开始（见 load）
 let myTurnId = ''           // 本端最近一次提交的 turnId：停止时按它精确操作
+// 本地待发队列：提交时另一端正在跑，后端只回 queued（这一轮没进 agent）。
+// 这里存着，等当前这一轮收尾后自动重发——否则那句提问会永远停在界面上，
+// 既没有回答也没有任何"还在等"的说明。
+const queue = reactive([])
 const device = deviceLabel() // 设备标签：另一端看到消息时标「来自手机端」
 
 const canSend = () => !streaming.value && (input.value.trim() || attachments.value.length)
+
+// 这条对话里等你的卡（审批/提问）：桌面把它们铺在对话里，手机同样铺在输入框上方，
+// 不另行跳页——用户正看着这段上下文，就地处理最不容易批错。
+const cards = computed(() => approvalsFor(props.kind === 'main' ? 'main' : 'thread',
+  props.kind === 'thread' ? props.thread?.id : ''))
+
+// 当前会话的展示状态：与桌面共用 sessionStatus.js，列表与会话头不会各说各话。
+// 会话打开的会话里终态一律亮出来（seenTurnAt 传空）：用户正看着这一轮，
+// 「失败/已停止」正是他要的信息，不需要再"确认一次"才显示。
+const localStatus = computed(() => statusOf({
+  thread: props.kind === 'thread' ? (props.thread || {}) : {},
+  live: { streaming: streaming.value, queued: queue.length > 0 },
+  // 用轮询到的实时审批数，不用列表快照里的 pendingApprovals（那要等下一次刷新）
+  approvals: cards.value.length,
+}))
+
+// 失败重试：重发最后一条提问（图片按 URL 还原成上传 id）。
+function retryLast() {
+  let q = null
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    if (messages.value[i].role === 'user') { q = messages.value[i]; break }
+  }
+  if (!q || !(q.text || '').trim()) { toast('没有可重发的提问', true); return }
+  const atts = (q.images || []).map(u => String(u).split('/').pop()).filter(Boolean)
+  messages.value.push({ role: 'user', text: q.text, images: (q.images || []), imgCount: atts.length })
+  scrollBottom()
+  stream({ message: q.text, attachments: atts }, null)
+}
 
 function scrollBottom() {
   nextTick(() => {
@@ -57,6 +93,16 @@ function histBlocks(m) {
   // 历史里 bot 消息自带 blocks（think/tool/text）；空 blocks 退回整段文本一块。
   if (Array.isArray(m.blocks) && m.blocks.length) return m.blocks
   return (m.text || '') ? [{ kind: 'text', text: m.text, round: 0 }] : []
+}
+
+// localTail 取本机在途那一轮的消息段（从最后一条提问起，含占位与已流出的
+// 回答）；不在跑或没有提问时返回空。投影要轮末才落这一轮，覆盖时靠它接回去。
+function localTail() {
+  if (!streaming.value) return []
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    if (messages.value[i].role === 'user') return messages.value.slice(i)
+  }
+  return []
 }
 
 async function load() {
@@ -80,7 +126,11 @@ async function load() {
       // 服务端重放补齐（另一端正在跑的那一轮的提问与已产出的回答才不会丢）。
       sinceSeq.value = r.seq || 0
       const th = r.thread || {}
-      messages.value = (th.messages || []).map(e => {
+      const hist = th.messages || []
+      // 本机在途那一轮在投影里还没有（要轮末才落）：覆盖前把它接回去，与桌面
+      // applyThreadMessages 同一条纪律——否则刚发出的提问会被一次重拉冲掉。
+      const tail = localTail()
+      messages.value = hist.map(e => {
         if (e.role === 'note') return { role: 'note', text: e.text || '' }
         if (e.role === 'user') {
           return {
@@ -89,8 +139,10 @@ async function load() {
             imgCount: (e.files || []).length,
           }
         }
-        return { role: 'bot', text: e.text || '', blocks: histBlocks({ text: e.text }), turn: e.in != null ? { in: e.in, out: e.out || 0, ms: e.ms } : null, streaming: false, paused: false, round: 0 }
+        return { role: 'bot', text: e.text || '', blocks: histBlocks({ text: e.text }), turn: e.in != null ? { in: e.in, out: e.out || 0, ms: e.ms, stopped: e.stopped } : null, streaming: false, paused: false, round: 0 }
       })
+      const dup = hist.some(e => e.role === 'user' && (e.text || '') === (tail[0]?.text || ''))
+      if (tail.length && !dup) messages.value.push(...tail)
     }
   } catch (e) { /* 拉取失败按空会话处理，输入框还在 */ }
   scrollBottom()
@@ -164,10 +216,15 @@ function onEvent(ev) {
       paused.value = { question: q, partial: info.partial || '' }
       scrollBottom()
     },
-    onEnd: () => {
+    onEnd: (bot, ev2) => {
+      // 订阅从投影序号续起时，上一轮的收尾帧会被重放：它既不能给刚起的一轮
+      // 归位，也不能提前放队列（那一轮其实还在跑）。只认本端记着的当前轮。
+      const ended = (ev2 && ev2.turnId) || ''
+      if (ended && myTurnId && ended !== myTurnId) return
       streaming.value = false
       typing.value = ''
       scrollBottom()
+      pumpQueue()
     },
     onError: (text, bot) => {
       streaming.value = false
@@ -180,6 +237,7 @@ function onEvent(ev) {
         messages.value.push({ role: 'err', text })
       }
       scrollBottom()
+      pumpQueue()
     },
     onStatus: text => { typing.value = text || '' },
     onRemoteUser: () => scrollBottom(),
@@ -255,8 +313,21 @@ async function send() {
   await stream({ message: text, attachments: atts }, null)
 }
 
-async function resume() {
-  if (!paused.value) return
+// pumpQueue 本轮收尾后把排队的下一条放出去（一次只放一条：后端按会话串行）。
+// 与桌面端 pumpQueue 同一语义；触发点是收尾事件，不是定时器。
+function pumpQueue() {
+  if (streaming.value || !queue.length) return
+  const it = queue.shift()
+  messages.value.push({
+    role: 'user', text: it.text,
+    images: it.atts.map(attachURL),
+    imgCount: it.atts.length,
+  })
+  scrollBottom()
+  stream({ message: it.text, attachments: it.atts }, null)
+}
+
+async function resume() {  if (!paused.value) return
   paused.value = null
   // 续跑接在被暂停的那条回答上，不另起新块——partial 已经在屏上了。
   const bot = messages.value.find(m => m.paused)
@@ -301,15 +372,14 @@ async function stream(body, reuseBot, urlOverride) {
     const r = (data && data.body) || {}
     myTurnId = r.turnId || ''
     if (r.status === 'queued') {
-      // 会话忙（另一端正在生成）：这一轮进了 FIFO 队列。
+      // 会话忙（另一端正在生成）：这一轮没有真的进 agent。撤回乐观气泡，
+      // 排进本地队列，本轮收尾后自动重发（与桌面端同一套语义）。
       streaming.value = false
       typing.value = ''
       const last = messages.value[messages.value.length - 1]
-      if (last && last.role === 'user') {
-        last.queued = true
-        last.position = r.position || 1
-      }
-      toast('小五正在回答（来自另一端），你的问题排在第 ' + (r.position || 1) + ' 位')
+      if (last && last.role === 'user' && last.text === body.message) messages.value.pop()
+      if (body.message) queue.push({ text: body.message, atts: body.attachments || [] })
+      toast('小五正在回答（来自另一端），这条已排队，本轮结束自动发出')
     }
   } catch (e) {
     if (controller.signal.aborted) return
@@ -384,6 +454,13 @@ defineExpose({ load })
 
 <template>
   <div class="m-chat">
+    <!-- 状态带：执行中/失败/等你处理，只在有状态时占位 -->
+    <div v-if="localStatus && localStatus.id !== 'idle'" class="m-statusbar"
+         :class="'st-' + localStatus.tone" role="status">
+      <SessionStatusBadge :status="localStatus" variant="mobile" />
+      <span v-if="localStatus.detail" class="m-status-detail">{{ localStatus.detail }}</span>
+      <button v-if="localStatus.id === 'failed'" class="m-btn small" type="button" @click="retryLast">重试</button>
+    </div>
     <div ref="scroller" class="m-chat-list" @scroll="noteStick" @click="e => { const c = e.target.closest?.('.file-chip'); if (c?.dataset.path) emit('preview', c.dataset.path) }">
       <template v-for="(m, i) in messages" :key="i">
         <div v-if="m.role === 'note'" class="ag-note">{{ m.text }}</div>
@@ -392,13 +469,16 @@ defineExpose({ load })
             <TimelineBlocks :blocks="m.blocks" :streaming="m.streaming" :paused="m.paused" :round="m.round"
                             :rate="m.rate || 0" @preview="path => emit('preview', path)" />
             <div v-if="m.turn || (!m.streaming && m.blocks.some(b => b.kind === 'text' && b.text))" class="turn-foot">
-              <div v-if="m.turn" class="turn-total">
-                {{ turnTotalText(m.turn) }}<template v-if="m.turn.stopped && m.turn.stopped !== 'end_turn'"> · {{ m.turn.stopped }}</template>
+              <div class="turn-meta">
+                <span v-if="turnOutcome(m)" class="turn-outcome" :class="'st-' + turnOutcome(m).tone">{{ turnOutcome(m).label }}</span>
+                <span v-else-if="!m.streaming && i === messages.length - 1" class="turn-outcome st-ok">完成</span>
+                <span v-if="m.turn" class="turn-total">{{ turnTotalText(m.turn) }}</span>
               </div>
             </div>
             <button v-if="m.paused" class="m-btn small" type="button" @click="resume">继续回答</button>
           </div>
           <div v-else class="msg-col">
+            <div v-if="m.remote" class="m-remote-tag">{{ m.device || '另一端' }}</div>
             <div v-if="m.images && m.images.length" class="msg-imgs">
               <a v-for="(src, j) in m.images" :key="j" class="msg-img" :href="mediaURL(src)" target="_blank" rel="noopener">
                 <img :src="mediaURL(src)" alt="" loading="lazy">
@@ -408,6 +488,8 @@ defineExpose({ load })
               {{ m.text }}
               <span v-if="m.imgCount && !(m.images && m.images.length)" class="meta"> 📷 ×{{ m.imgCount }}</span>
             </div>
+            <div v-if="m.queued" class="m-queued-chip">排队中</div>
+            <div v-if="m.canceled" class="m-queued-chip">已取消</div>
           </div>
         </div>
       </template>
@@ -421,6 +503,10 @@ defineExpose({ load })
     </div>
 
     <div class="m-composer" ref="footEl">
+      <!-- 等你的卡：就地处理，别让"小五在等审批"只写在别处 -->
+      <div v-if="cards.length" class="m-approvals">
+        <MobileApprovalCard v-for="it in cards" :key="it.id" :item="it" />
+      </div>
       <div v-if="paused" class="m-composer-hint">上一条回答已暂停，部分内容已保留</div>
       <!-- 会话配置：模型 / 思考强度 / 审批档位。主会话没有会话级配置，整行不出现。 -->
       <div v-if="kind === 'thread' && (capsLoading || (caps && caps.length))" class="m-cap-row">

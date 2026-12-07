@@ -1111,7 +1111,8 @@ describe('一轮进行中切换会话', () => {
     expect(sock.closed).toBe(false)
     expect(wrapper.get('.ag-item.active').text()).toContain('第二件事')
     expect(timeline()).toContain('另一个回答')
-    expect(wrapper.find('.ag-gen').exists()).toBe(true) // 后台那轮在列表上标出来
+    // 后台那轮在列表上标「执行中」（状态徽标只有一处，未读/生成中不再二选一）
+    expect(wrapper.findAll('.ag-item .ss-badge.st-run')).toHaveLength(1)
 
     // 后台增量从原来那条连接进来，只进它自己的缓冲，不串到当前会话的时间线
     sock.push({ turnId: turn.turnId, type: 'delta', delta: '继续写' })
@@ -1124,7 +1125,7 @@ describe('一轮进行中切换会话', () => {
     expect(timeline()).toContain('写到一半')
     expect(timeline()).toContain('继续写')
     expect(wrapper.get('[aria-label="停止本轮"]').exists()).toBe(true) // 仍是进行中
-    expect(wrapper.find('.ag-gen').exists()).toBe(false) // 正在看的这个不占标记
+    expect(wrapper.findAll('.ag-item .ss-badge.st-run')).toHaveLength(1) // 正在看的也标出来，状态不因"在看"而隐藏
     turn.close()
   })
 
@@ -1142,7 +1143,7 @@ describe('一轮进行中切换会话', () => {
     data.threads.find(t => t.id === 'th1').state = 'idle'
     turn.push({ type: 'turn.end', turn: { in: 10, out: 5 } })
     await flushPromises()
-    expect(wrapper.find('.ag-gen').exists()).toBe(false)
+    expect(wrapper.findAll('.ag-item .ss-badge.st-run')).toHaveLength(0)
     expect(sock.closed).toBe(true)
 
     // 切回去：已归位，不再显示进行中
@@ -1162,7 +1163,7 @@ describe('一轮进行中切换会话', () => {
 
     await pickWs('notes') // 收起 ws1、展开 notes：折叠那行的徽标顶上来自代
     expect(wrapper.get('.ws-item.active').text()).toContain('notes')
-    expect(headOf('proj-a').text()).toContain('1 生成中')
+    expect(headOf('proj-a').text()).toContain('1 执行中')
     expect(wrapper.get('.ag-item.active').text()).toContain('第二件事')
     held.close()
   })
@@ -1198,6 +1199,9 @@ describe('一轮进行中切换会话', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(JSON.parse(fetchMock.mock.calls[1][1].body).message).toBe('排队一')
     expect(wrapper.findAll('.qrow')).toHaveLength(1)
+    // 队列里的这条真的上路了：时间线里必须有它的提问气泡（用户报的「排队
+    // 自动发出后看不到自己问了什么」）。
+    expect(timeline()).toContain('排队一')
 
     const turnB = turnLog[1]             // 队列第一条上路后拿到的新一轮
     pushTurn(turnB.tid, turnB.turnId, { type: 'turn.end' })   // 再下一条
@@ -1210,6 +1214,44 @@ describe('一轮进行中切换会话', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(JSON.parse(fetchMock.mock.calls[2][1].body).message).toBe('排队二')
     expect(wrapper.find('.qbar').exists()).toBe(false)
+  })
+
+  it('重放的上一轮收尾不会把刚放出去的排队项打回本地队列', async () => {
+    data.threads = [copy(thread)]
+    await show()
+    const turnA = await startTurn('第一轮')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('排队项')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    turnA.close() // 第一轮结束 → 队列第一条自动上路
+    await flushPromises(); await flushPromises()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(timeline()).toContain('排队项')
+
+    // 订阅从投影序号续起时，上一轮的 turn.end 会被重放一次：它不能给刚开跑的
+    // 新一轮归位，否则气泡会被随后的投影覆盖冲掉（用户报的「排队自动发出的
+    // 问题没打印出来」）。
+    turnA.close()
+    await flushPromises()
+    expect(wrapper.find('[aria-label="停止本轮"]').exists()).toBe(true)
+    expect(timeline()).toContain('排队项')
+  })
+
+  it('刚发出的排队项遇到重拉投影时不丢提问', async () => {
+    data.threads = [copy(thread), copy(second)]
+    await show()
+    const turnA = await startTurn('第一轮')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('排队项')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    turnA.close() // 本轮结束 → 排队项自动上路
+    await flushPromises(); await flushPromises()
+    expect(timeline()).toContain('排队项')
+
+    // 服务端投影里还没有这一轮（要轮末才落盘），state 也还没翻 running：
+    // 这时切走再切回会重拉投影，不能把刚发出的提问冲掉。
+    data.threads.find(t => t.id === 'th1').state = 'idle'
+    await pickSession('第二件事')
+    await pickSession('第一件事')
+    expect(timeline()).toContain('排队项')
   })
 
   it('队列可暂停、提到队首、取回编辑、撤掉与清空', async () => {
@@ -2050,5 +2092,45 @@ describe('打开会话时的订阅游标', () => {
   it('内核没报序号（旧内核）时退回 since=0，只收新事件', async () => {
     await show()
     expect(esFor('th1').url).toContain('since=0')
+  })
+})
+
+describe('会话状态带与轮次终态', () => {
+  it('末轮失败：会话头给出原因与重试，点重试重新提交上一条提问', async () => {
+    data.threads = [{
+      ...copy(thread),
+      lastTurn: { status: 'error', at: '2026-10-17T10:01:00Z', error: '连接超时' },
+    }]
+    await show()
+    const bar = wrapper.get('.ag-statusbar')
+    expect(bar.text()).toContain('失败')
+    expect(bar.text()).toContain('连接超时')
+
+    const before = fetchMock.mock.calls.length
+    await bar.get('button').trigger('click') // 重试
+    await flushPromises()
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(before)
+    const body = JSON.parse(fetchMock.mock.calls.at(-1)[1].body)
+    expect(body.message).toBe('帮我看下目录')
+  })
+
+  it('被停的那一轮在页脚标「已停止」，不再摊英文 stopped', async () => {
+    data.threads = [{
+      ...copy(thread),
+      messages: [
+        { role: 'user', text: '跑一下', at: '2026-10-17T10:00:00Z' },
+        { role: 'assistant', text: '半截回答', in: 3, out: 2, ms: 800, stopped: 'cancelled' },
+      ],
+    }]
+    await show()
+    const foot = wrapper.get('.turn-foot').text()
+    expect(foot).toContain('已停止')
+    expect(foot).not.toContain('cancelled')
+  })
+
+  it('正常跑完且已读：列表不挂失败/停止徽标，会话头也不占状态带', async () => {
+    await show()
+    expect(wrapper.find('.ag-statusbar').exists()).toBe(false)
+    expect(wrapper.findAll('.ag-item .ss-badge')).toHaveLength(0)
   })
 })

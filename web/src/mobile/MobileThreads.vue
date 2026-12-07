@@ -4,13 +4,21 @@
 // 弹层；新建项目在手机上浏览电脑目录（GET /api/acp/dirs 逐层懒列举）后
 // POST /api/acp/workspaces 创建——与桌面端同一组接口。终端入口刻意不做——
 // 终端通道只收本机回环，见 internal/admin/terminal.go 的硬闸说明。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
 import { toast } from '../store.js'
 import { ago } from '../format.js'
+import { getPref, setPref } from '../prefs.js'
+import { setActivity, summarizeThreads } from '../activity.js'
+import { statusOf, summarize } from '../sessionStatus.js'
+import { approvals } from '../approvals.js'
+import SessionStatusBadge from '../components/SessionStatusBadge.vue'
+import MobileApprovalCard from './MobileApprovalCard.vue'
 import SelectBox from '../components/SelectBox.vue'
 
 const emit = defineEmits(['open'])
+// active：外壳把本页保活后，轮询只在用户真正看着工作区时才跑。
+const props = defineProps({ active: { type: Boolean, default: true } })
 
 const workspaces = ref([])
 const threads = ref([])
@@ -21,29 +29,78 @@ const creating = ref(false)
 // 两级导航：list = 项目列表；ws = 某项目的会话列表
 const view = ref('list')
 const currentWs = ref(null)
+const approvalsOpen = ref(false) // 跨会话待处理清单
 
 /* ---------- 数据 ---------- */
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const r = await api('GET', '/api/acp/threads')
     workspaces.value = r.workspaces || []
     threads.value = r.threads || []
     agents.value = (r.acp && r.acp.agents) || []
+    // 全局角标（手机底部「工作区」、桌面托盘）与列表同源
+    setActivity(r.summary || summarizeThreads(threads.value))
     // 管理态下 currentWs 持有的是旧对象引用，load 后按 id 对齐新数据
     if (currentWs.value) {
       currentWs.value = workspaces.value.find(w => w.id === currentWs.value.id) || currentWs.value
     }
   } catch (e) {
-    toast('加载会话失败：' + e.message, true)
+    if (!quiet) toast('加载会话失败：' + e.message, true)
   } finally {
-    loading.value = false
+    if (!quiet) loading.value = false
   }
 }
-onMounted(load)
+// 列表新鲜度：另一台设备在跑什么，本端没有那些会话的订阅，靠 15s 轻刷看板。
+// 只在「工作区」标签真正可见时刷，切到别的标签不白跑请求。
+let pollTimer = null
+onMounted(() => {
+  load()
+  pollTimer = setInterval(() => {
+    if (!props.active || document.visibilityState === 'hidden') return
+    load(true)
+  }, 15000)
+})
+onBeforeUnmount(() => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null } })
 
-const isRunning = t => t.state === 'running' || !!t.turnStartedAt
+// 已读与「确认过的末轮」：与桌面同一组 prefs 键，换端也能对齐。
+const SEEN_KEY = 'friday-acp-seen'
+const SEEN_TURN_KEY = 'friday-acp-seen-turn'
+function readMap(key) {
+  try {
+    const raw = JSON.parse(getPref(key) || '{}')
+    const out = {}
+    for (const [k, v] of Object.entries(raw)) if (typeof v === 'string') out[k] = v
+    return out
+  } catch { return {} }
+}
+const seen = reactive(readMap(SEEN_KEY))
+const seenTurn = reactive(readMap(SEEN_TURN_KEY))
+function markSeen(t) {
+  const at = (t && t.updatedAt) || new Date().toISOString()
+  seen[t.id] = at
+  seenTurn[t.id] = at // 失败/停止的提示保留到真正打开过这条会话
+  const live = new Set(threads.value.map(x => x.id))
+  for (const k of Object.keys(seen)) if (!live.has(k)) delete seen[k]
+  for (const k of Object.keys(seenTurn)) if (!live.has(k)) delete seenTurn[k]
+  setPref(SEEN_KEY, JSON.stringify(seen))
+  setPref(SEEN_TURN_KEY, JSON.stringify(seenTurn))
+}
+const isUnread = t => !!seen[t.id] && !!t.updatedAt && t.updatedAt > seen[t.id]
+
+// 列表行的状态：服务端事实 + 待处理审批 + 已确认终态，与桌面同一套判定。
+function statusFor(t) {
+  return statusOf({
+    thread: t,
+    approvals: t.pendingApprovals || 0,
+    unread: isUnread(t),
+    seenTurnAt: seenTurn[t.id] || '',
+  })
+}
+const wsSummary = id => summarize(
+  threads.value.filter(t => t.workspaceId === id).map(statusFor),
+)
 
 // 项目行信息：会话数 + 最近活跃
 const wsInfo = computed(() => {
@@ -80,6 +137,7 @@ function backToList() {
   currentWs.value = null
 }
 function open(t) {
+  markSeen(t) // 打开即确认：失败/停止的提示与未读点随之消掉
   emit('open', t)
 }
 
@@ -272,6 +330,10 @@ defineExpose({ load })
     <template v-if="view === 'list'">
       <div class="m-pane-head">
         <span class="m-pane-title">项目</span>
+        <button v-if="approvals.length" class="m-btn small wait" type="button"
+                :aria-label="approvals.length + ' 条待处理审批或提问'" @click="approvalsOpen = true">
+          待处理 {{ approvals.length }}
+        </button>
         <button class="m-btn primary small" type="button" @click="openProjSheet">＋ 新项目</button>
       </div>
       <div class="m-list">
@@ -285,6 +347,10 @@ defineExpose({ load })
               {{ (wsInfo[w.id] || {}).count || 0 }} 个会话<template v-if="(wsInfo[w.id] || {}).latest"> · 最近 {{ ago((wsInfo[w.id]).latest) }}前</template>
             </span>
           </span>
+          <!-- 折叠在外也要看出组里有事：执行中 / 待处理 / 失败 -->
+          <span v-if="wsSummary(w.id).running" class="m-sum-chip run">{{ wsSummary(w.id).running }} 执行</span>
+          <span v-if="wsSummary(w.id).needsYou" class="m-sum-chip wait">{{ wsSummary(w.id).needsYou }} 待处理</span>
+          <span v-if="wsSummary(w.id).failed" class="m-sum-chip bad">{{ wsSummary(w.id).failed }} 失败</span>
         </button>
         <div v-if="loading" class="m-empty">加载中…</div>
       </div>
@@ -300,6 +366,10 @@ defineExpose({ load })
         <button class="m-ico-btn" type="button" aria-label="项目设置" @click="openManage">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
         </button>
+        <button v-if="approvals.length" class="m-btn small wait" type="button"
+                :aria-label="approvals.length + ' 条待处理审批或提问'" @click="approvalsOpen = true">
+          待处理 {{ approvals.length }}
+        </button>
         <button class="m-btn primary small" type="button" @click="openWsSheet">＋ 新会话</button>
       </div>
       <div class="m-list">
@@ -311,7 +381,7 @@ defineExpose({ load })
             <span class="m-row-title">{{ t.title || '未命名会话' }}</span>
             <span class="m-row-sub">{{ t.agent }}<template v-if="t.updatedAt"> · {{ ago(t.updatedAt) }}前</template></span>
           </span>
-          <span v-if="isRunning(t)" class="m-dot run" title="运行中"></span>
+          <SessionStatusBadge :status="statusFor(t)" variant="mobile" />
           <span class="m-row-x" role="button" aria-label="删除会话" @click.stop="askDeleteThread(t)">×</span>
         </button>
         <div v-if="loading" class="m-empty">加载中…</div>
@@ -429,6 +499,20 @@ defineExpose({ load })
         <div class="m-sheet-acts">
           <button class="m-btn" type="button" @click="confirmState = null">取消</button>
           <button class="m-btn danger" type="button" @click="doConfirm">确认</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 跨会话待处理：手机上不把审批卡藏进某条会话里，一处列全 -->
+    <div v-if="approvalsOpen" class="m-sheet-mask" @click.self="approvalsOpen = false">
+      <div class="m-sheet" role="dialog" aria-label="待处理审批与提问">
+        <div class="m-sheet-title">待处理 · {{ approvals.length }}</div>
+        <div class="m-approvals">
+          <MobileApprovalCard v-for="it in approvals" :key="it.id" :item="it" show-from />
+          <div v-if="!approvals.length" class="m-empty">都处理完了。</div>
+        </div>
+        <div class="m-sheet-acts">
+          <button class="m-btn block" type="button" @click="approvalsOpen = false">关闭</button>
         </div>
       </div>
     </div>

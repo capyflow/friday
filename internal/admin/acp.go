@@ -17,6 +17,7 @@ import (
 	vhttp "github.com/capyflow/vortexv3/server/http"
 
 	"github.com/capyflow/friday/internal/acp"
+	"github.com/capyflow/friday/internal/approval"
 	"github.com/capyflow/friday/internal/config"
 	"github.com/capyflow/friday/internal/eventbus"
 	"github.com/capyflow/friday/internal/logx"
@@ -152,11 +153,66 @@ func (s *Server) handleAcpThreads(ctx *vhttp.Context) error {
 	if s.cfg != nil {
 		cfg = s.cfg.Snapshot().Acp.Normalized()
 	}
+	threads := s.acp.List()
+	pending := s.pendingApprovalsByThread()
+	// 逐条会话带上待处理数：列表行要标「待处理」，不该让每个客户端再拉一遍
+	// /api/approvals 自己对齐（对齐逻辑还容易和会话列表的刷新节奏错位）。
+	for i := range threads {
+		threads[i].PendingApprovals = pending[threads[i].ID]
+	}
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
 		"workspaces": s.acp.WorkspaceList(),
-		"threads":    s.acp.List(),
+		"threads":    threads,
 		"acp":        cfg,
+		// summary 是导航角标/托盘要的汇总：一次算好，别让每个客户端各自遍历。
+		// needsYou = 该会话有等你处理的审批卡（同一会话多张只算一条会话）。
+		"summary": acpSummary(threads, pending),
 	})
+}
+
+// pendingApprovalsByThread 数出「每个会话有几张待处理审批卡」。
+func (s *Server) pendingApprovalsByThread() map[string]int {
+	out := map[string]int{}
+	if s.approver == nil {
+		return out
+	}
+	for _, it := range s.approver.Pending() {
+		if it.Source == approval.SourceACP && it.ThreadID != "" {
+			out[it.ThreadID]++
+		}
+	}
+	return out
+}
+
+// acpSummary 汇总会话状态：running（正在执行）、needsYou（等你处理）、
+// failed（末轮失败）、stopped（末轮被你停掉/异常中断）。列表行与全局角标
+// 都读这一份，避免桌面、手机各算一套。
+func acpSummary(threads []acp.Thread, pending map[string]int) map[string]int {
+	sum := map[string]int{"running": 0, "needsYou": 0, "failed": 0, "stopped": 0}
+	for _, th := range threads {
+		running := th.State == acp.StateRunning
+		if running {
+			sum["running"]++
+		}
+		// 在跑的会话也可能同时挂着审批卡（agent 一边跑一边问）：两边都计数。
+		if pending[th.ID] > 0 {
+			sum["needsYou"]++
+		}
+		if running {
+			continue // 在跑的会话不计末轮终态，避免「又在跑又失败」两说
+		}
+		lt := th.LastTurn
+		if lt == nil {
+			continue
+		}
+		switch lt.Status {
+		case "error":
+			sum["failed"]++
+		case "cancelled", "max_tokens", "refusal", "interrupted":
+			sum["stopped"]++
+		}
+	}
+	return sum
 }
 
 // handleAcpWorkspacesCreate 新建工作区：{"name":"proj-a","dirs":["~/code/a","~/shared"]}。

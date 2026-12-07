@@ -10,11 +10,16 @@ export const MODE_LABELS = [
   { id: 'work', label: '工作', hint: '工作模式：在工作区里把活交给智能体（内置 friday 或外部 agent），每个会话一份上下文；内置终端也在这里' },
 ]
 
+// 启动落在当前模式的主入口：工作模式直接进工作区（「聊天」只在生活模式的导航里，
+// 工作模式首屏若停在聊天页，用户看到的是一个导航上找不到入口的主对话）；生活模式
+// 进主会话。模式下记住的只是「在哪一侧」，具体页面每次启动都回该侧的主入口。
+const startMode = getPref(MODE_KEY) === 'work' ? 'work' : 'life'
+
 export const store = reactive({
   loggedIn: false,
   username: '',
-  view: 'chat',
-  mode: getPref(MODE_KEY) === 'work' ? 'work' : 'life',
+  view: startMode === 'work' ? 'agent' : 'chat',
+  mode: startMode,
   settingsOpen: false,
   settingsSection: '',  // 下次打开设置时定位的 section id，一次性：SettingsModal 读走即清零
   setupStatus: null,

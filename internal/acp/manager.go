@@ -155,6 +155,20 @@ type Thread struct {
 	// 缓存写+输入），只统计上报过缓存读的轮次，0 = 没数据（agent 没报）。
 	OutRate  float64 `json:"outRate,omitempty"`
 	CacheHit float64 `json:"cacheHit,omitempty"`
+	// LastTurn 是最后一轮的结果摘要（List/Get 在响应副本上现算，不落盘）：
+	// 列表行靠它标「失败 / 已停止」，不用把消息拉到客户端。
+	LastTurn *TurnBrief `json:"lastTurn,omitempty"`
+	// PendingApprovals 是这条会话待处理的审批卡数量（/api/acp/threads 在响应
+	// 副本上填，不落盘）：列表行「待处理」靠它，不必让每个客户端各拉一遍审批。
+	PendingApprovals int `json:"pendingApprovals,omitempty"`
+}
+
+// TurnBrief 是一条会话「最后一轮」的结果：状态词沿用 Entry.Stopped 的取值，
+// At 是这一轮落盘的时刻（前端拿它当「确认过」的游标）。
+type TurnBrief struct {
+	Status string    `json:"status"` // end_turn | cancelled | error | max_tokens | refusal | interrupted
+	At     time.Time `json:"at"`
+	Error  string    `json:"error,omitempty"` // 失败原因（取投影里「本轮失败：…」那一段）
 }
 
 // UnmarshalJSON 兼容 261029 之前的投影：那时会话直接带 `workspace`（目录路径）、
@@ -588,6 +602,39 @@ func headStats(msgs []Entry) (outRate, cacheHit float64) {
 	return outRate, cacheHit
 }
 
+// lastTurnOf 从投影里取「最后一轮」的结果摘要。
+//
+// 为什么在响应副本上现算、不落新字段：投影里 assistant 的 Stopped 与随后的
+// note 已经带着这一轮的全部事实（跑完/被停/失败原因），再存一份只会两边漂移。
+// 列表行据此显示「失败 / 已停止」，不必把整段消息拉到客户端。
+//
+// At 兼作这一轮的身份：前端记住自己确认过的时刻，失败/停止的提示就保留到用户
+// 真正打开会话为止（见 web/src/sessionStatus.js 的 seenTurn）。
+func lastTurnOf(msgs []Entry) *TurnBrief {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		e := msgs[i]
+		if e.Role != "assistant" {
+			continue
+		}
+		b := &TurnBrief{Status: e.Stopped, At: e.At}
+		if b.Status == "" {
+			b.Status = "end_turn"
+		}
+		// 失败原因写在紧随其后的 note 里（appendTurnLocked 的「本轮失败：…」）。
+		// 只看到连续 note 为止：再往后就是下一轮的内容了。
+		for j := i + 1; j < len(msgs); j++ {
+			if msgs[j].Role != "note" {
+				break
+			}
+			if strings.HasPrefix(msgs[j].Text, "本轮失败：") {
+				b.Error = strings.TrimPrefix(msgs[j].Text, "本轮失败：")
+			}
+		}
+		return b
+	}
+	return nil
+}
+
 // List 返回全部 thread（含动态计算的状态）。
 func (m *Manager) List() []Thread {
 	m.mu.Lock()
@@ -600,6 +647,7 @@ func (m *Manager) List() []Thread {
 		}
 		cp := *th
 		cp.OutRate, cp.CacheHit = headStats(th.Messages)
+		cp.LastTurn = lastTurnOf(th.Messages)
 		cp.Messages = nil
 		// Normalized：内置条目（friday）是代码注入的、不在 config.yaml 里，
 		// 拿原始清单判存在会把每条内置会话都显示成「已失联」。
@@ -624,6 +672,7 @@ func (m *Manager) Get(id string) (Thread, bool) {
 	cp := *th
 	cp.Messages = append([]Entry{}, th.Messages...)
 	cp.OutRate, cp.CacheHit = headStats(th.Messages)
+	cp.LastTurn = lastTurnOf(th.Messages)
 	if _, ok := m.cfgFn().Normalized().Agent(th.Agent); !ok {
 		cp.State = StateOrphaned
 	}
@@ -1268,8 +1317,44 @@ func (m *Manager) armIdle(key string) {
 	if ps.idle != nil {
 		ps.idle.Stop()
 	}
-	ps.idle = time.AfterFunc(idle, func() { m.killProc(key, "空闲回收") })
+	ps.idle = time.AfterFunc(idle, func() { m.killIdle(key, ps) })
 	ps.mu.Unlock()
+}
+
+// killIdle 处理空闲计时到点：只有「还是当初武装计时的那条连接」且「没有正在
+// 跑的轮次」才真正回收。
+//
+// 认身份是为了防旧计时器误杀：计时器按 key 回调，而旧连接留下的计时器到期时
+// 按 key 查到的是后来重建的那条进程——不校验就会把一条刚拉起、正在干活的进程
+// 杀掉（用户看到的是「agent 突然自己没了」）。
+//
+// 看轮次是因为 Options/Capabilities 也会武装计时器（见 ensureProc 的收尾），
+// 而会话里那一轮可能正跑着（外部 agent 一轮几十分钟很正常）。空转的计时器到点
+// 就杀，投影像还没落盘的这一轮就永远停在 running、会话只剩半截（261207 现场：
+// 12:08 拉能力清单武装计时器，12:14 一轮开跑，12:18 到点把正在跑的进程回收，
+// 这一轮从此没有收尾日志）。
+func (m *Manager) killIdle(key string, ps *procState) {
+	m.mu.Lock()
+	cur := m.procs[key]
+	busy := false
+	if cur == ps {
+		for _, lv := range m.live {
+			if lv.ps == ps && lv.turnID != "" {
+				busy = true
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+	if cur != ps {
+		return // 计时器属于已被替换/回收的连接：不能拿它杀现在这条
+	}
+	if busy {
+		// 轮次还没收尾：轮末会重新武装，这里先续上，别让回收从此停摆。
+		m.armIdle(key)
+		return
+	}
+	m.killProc(key, "空闲回收")
 }
 
 // ensureLive 保证该 thread 有进程与会话，返回会话记录与是否发生了降级。
@@ -2036,6 +2121,14 @@ func (m *Manager) SubmitTurn(ctx context.Context, id, text string, imgs []Image,
 	// 既不知道在等什么也等不到结果（docs/MULTI-DEVICE-SYNC.md §2.3 缺陷 1）。
 	mu := m.threadLock(id)
 	if !mu.TryLock() {
+		// 排队：广播出去，另一端也看得见「有人排着队」。队列在发起端本地
+		// （能编辑/删除），所以不给 position——写死 1 会是假话。turnID 留空：
+		// 真正开跑时前端重新 POST 会拿到新 id，占位 id 只会让另一端多一条
+		// 对不上的气泡。
+		m.publish(session, eventbus.TypeTurnQueued, "", origin, map[string]any{
+			"text":   text,
+			"images": len(imgs),
+		})
 		return SubmitResult{
 			TurnID: turnID, Status: "queued",
 			Seq: m.currentSeq(session), Session: session,
@@ -2590,12 +2683,44 @@ func (m *Manager) Stop(id string) bool {
 	return lv.proc.conn.Cancel(context.Background(), acp.CancelNotification{SessionId: acp.SessionId(sid)}) == nil
 }
 
+// procLockWait 是能力清单/切换取值等「看一眼」的请求最多等会话串行锁多久。
+// 正常情况一轮在轮末放锁，等不到就说明这一轮卡住了（进程没了、agent 不再
+// 应答）。此时必须给调用方一个可重试的错误：无限等会把 HTTP 请求和前端
+// 「能力加载中」永远挂着——会话越卡，越拿不到能力，连改都改不了。
+// 变量而不是常量：测试要把它缩短才能覆盖超时分支。
+var procLockWait = 20 * time.Second
+
+// lockWithin 在预算内拿一把 sync.Mutex，拿不到返回错误。
+// 用于可能被卡死的一轮长期占住的会话串行锁（见 ensureProc）。
+func lockWithin(mu *sync.Mutex, budget time.Duration) error {
+	if mu.TryLock() {
+		return nil
+	}
+	deadline := time.NewTimer(budget)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-deadline.C:
+			return fmt.Errorf("会话正在执行一轮，%s 内没等到它收尾（可先停止这一轮再试）", budget)
+		case <-tick.C:
+			if mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
 // ensureProc 保证 thread 有存活会话并返回它（Options/SetOption 共用）。
 // 全程持 thread 串行锁：与 Send 互斥，避免和 turn 里的 ensureLive 竞争；
 // 返回的 unlock 在用完后调用（顺带停掉这条连接的空闲回收计时）。
 func (m *Manager) ensureProc(id string) (*live, *Thread, func(), error) {
 	mu := m.threadLock(id)
-	mu.Lock()
+	// 等会话锁带预算：与 Send 互斥是必要的，但不能无限等（见 procLockWait）。
+	if err := lockWithin(mu, procLockWait); err != nil {
+		return nil, nil, nil, err
+	}
 	c := m.cfgFn().Normalized()
 	if !c.Enabled {
 		mu.Unlock()

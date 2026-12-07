@@ -5,8 +5,10 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { store, toast, toastState, hideModal, modalState } from '../store.js'
+import { activity } from '../activity.js'
 import { setToken, hydrateToken } from '../auth.js'
 import { push, startPush, stopPush } from './push.js'
+import { startApprovals, stopApprovals } from '../approvals.js'
 import MobileLogin from './MobileLogin.vue'
 import MobileChat from './MobileChat.vue'
 import MobileThreads from './MobileThreads.vue'
@@ -115,14 +117,17 @@ onMounted(() => {
 watch(() => store.loggedIn, ok => {
   if (ok) {
     startPush()
+    startApprovals() // 审批卡等你处理：与会话状态「待处理」同源
   } else {
     stopPush()
+    stopApprovals()
     openThread.value = null
     tab.value = 'chat'
   }
 })
 onBeforeUnmount(() => {
   stopPush()
+  stopApprovals()
   if (stopKb) { stopKb(); stopKb = null }
 })
 
@@ -193,7 +198,7 @@ watch(tab, v => {
         <!-- 工作区：会话列表 ↔ 会话（对话 + 文件） -->
         <div v-show="tab === 'threads'" class="m-fill">
           <div v-if="!openThread" class="m-fill">
-            <MobileThreads ref="threadsRef" @open="openThreadFrom" />
+            <MobileThreads ref="threadsRef" :active="tab === 'threads'" @open="openThreadFrom" />
           </div>
           <div v-else class="m-fill m-thread">
             <div class="m-thread-head">
@@ -222,6 +227,8 @@ watch(tab, v => {
         <button class="m-nav-item" :class="{ on: tab === 'threads' }" type="button" @click="tab = 'threads'">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></svg>
           <span>工作区</span>
+          <i v-if="activity.needsYou" class="m-badge wait" :aria-label="activity.needsYou + ' 条会话在等你处理'">{{ activity.needsYou > 99 ? '99+' : activity.needsYou }}</i>
+          <i v-else-if="activity.running" class="m-run-dot" aria-label="有会话正在执行"></i>
         </button>
         <button class="m-nav-item" :class="{ on: tab === 'notices' }" type="button" @click="tab = 'notices'">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>

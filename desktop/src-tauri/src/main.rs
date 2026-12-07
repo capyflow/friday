@@ -934,7 +934,8 @@ fn main() {
             sync_notifications,
             pick_data_dir_dialog,
             apply_data_dir,
-            open_url
+            open_url,
+            tray_status
         ])
         .build(tauri::generate_context!())
         .expect("构建 Tauri 应用失败")
@@ -1035,6 +1036,37 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    Ok(())
+}
+
+/// 把会话看板的状态推到托盘：图标旁一个数字（macOS 的 title），tooltip 写全。
+///
+/// 为什么由前端推：状态来自服务端投影 + 事件流，前端才是唯一知道"此刻几条在跑
+/// 几条等你"的地方；后端只负责把数字画到托盘上。窗口仍按内核窗口校验，
+/// 网页里任何来源调不动它。
+#[tauri::command]
+fn tray_status(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    running: u32,
+    needs_you: u32,
+    failed: u32,
+) -> Result<(), String> {
+    check_kernel_window(&app, &window)?;
+    let tray = match app.tray_by_id("friday") {
+        Some(t) => t,
+        None => return Ok(()),
+    };
+    // macOS：图标旁显示「● N」（N = 等你处理 + 在跑；失败单独看 tooltip）。
+    // 其他平台 set_title 不支持，静默跳过（托盘菜单仍能看 tooltip）。
+    #[cfg(target_os = "macos")]
+    {
+        let n = running + needs_you;
+        let title = if n > 0 { Some(format!("● {}", n)) } else { None };
+        tray.set_title(title).map_err(|e| e.to_string())?;
+    }
+    let tip = format!("Friday · {} 执行 · {} 待处理 · {} 失败", running, needs_you, failed);
+    let _ = tray.set_tooltip(Some(tip));
     Ok(())
 }
 

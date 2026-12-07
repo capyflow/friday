@@ -77,6 +77,9 @@ export function applyEvent(ev, ctx) {
     if (tail && !tail.turnId && tail.text === (ev.text || '')) {
       tail.remote = true
       tail.device = ev.device || tail.device || ''
+      // 排队中的那条真的开跑了：撤掉「排队中」标记（否则气泡会一直挂着）。
+      tail.queued = false
+      tail.position = 0
       if (ctx.onRemoteUser) ctx.onRemoteUser(tail)
       return
     }
@@ -93,10 +96,12 @@ export function applyEvent(ev, ctx) {
   }
 
   if (type === 'turn.queued') {
-    const u = userFor(ctx, ev.turnId, ev.text)
+    // 有 turnId 才按轮次归属；ACP 侧排队时后端还不知道真正的 turnId（要等
+    // 前端重发），只按文本找——找不到就在另一端留个「排队中」的痕。
+    const u = ev.turnId ? userFor(ctx, ev.turnId, ev.text) : null
     if (u) {
       u.queued = true
-      u.position = ev.position || 1
+      u.position = ev.position || 0
       // 别人排的队，本端标一句「手机端排队中」，免得以为没人理。
       if (!u.remote) u.device = ev.device || ''
     } else if (ev.clientId && ev.clientId !== ctx.mine) {
@@ -105,7 +110,7 @@ export function applyEvent(ev, ctx) {
       u2.turnId = ev.turnId || ''
       u2.remote = true
       u2.queued = true
-      u2.position = ev.position || 1
+      u2.position = ev.position || 0
       u2.device = ev.device || ''
       ctx.messages.push(u2)
       if (ctx.onRemoteUser) ctx.onRemoteUser(u2)
@@ -183,6 +188,9 @@ export function applyEvent(ev, ctx) {
     const bot = botFind(ctx, ev.turnId)
     if (!bot) return
     bot.streaming = false
+    // 失败要在气泡上留一个「终态」：收尾事件只带 error 文本，没有 turn 汇总，
+    // 页脚靠这个标记画 ⚠（刷新后由投影里的 stopped=error 复原）。
+    bot.failed = true
     closeRunningTools(bot)
     if (ctx.onError) ctx.onError(ev.error || '这一轮回复失败了', bot)
     return

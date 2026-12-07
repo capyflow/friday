@@ -19,7 +19,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { api, authFailed } from '../api.js'
 import { authHeaders, mediaURL } from '../auth.js'
 import { popIn } from '../anim.js'
-import { turnTotalText, answerText, histBlocks } from '../blocks.js'
+import { turnTotalText, answerText, histBlocks, turnOutcome } from '../blocks.js'
 import { feedRate, fmtRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
@@ -27,6 +27,9 @@ import { applyEvent } from '../turnevents.js'
 import { ago, fmtTokens } from '../format.js'
 import { getPref, setPref } from '../prefs.js'
 import { store, toast } from '../store.js'
+import { setActivity, summarizeThreads } from '../activity.js'
+import { statusOf, summarize } from '../sessionStatus.js'
+import SessionStatusBadge from './SessionStatusBadge.vue'
 import TimelineBlocks from './TimelineBlocks.vue'
 import CopyMessageButton from './CopyMessageButton.vue'
 import ChatComposer from './ChatComposer.vue'
@@ -76,7 +79,9 @@ function setView(v) {
   setPref(VIEW_KEY, v)
 }
 // 每条会话上次被打开的时刻（未读判定用）：本机展示偏好，跟着 prefs 一起冷备
+const SEEN_TURN_KEY = 'friday-acp-seen-turn'
 const seen = reactive(readSeen())
+const seenTurn = reactive(readSeenTurn())
 function readSeen() {
   const out = {}
   try {
@@ -85,13 +90,27 @@ function readSeen() {
   } catch { /* 坏数据当没记录 */ }
   return out
 }
+function readSeenTurn() {
+  const out = {}
+  try {
+    const raw = JSON.parse(getPref(SEEN_TURN_KEY) || '{}')
+    for (const [k, v] of Object.entries(raw)) if (typeof v === 'string') out[k] = v
+  } catch { /* 坏数据当没记录 */ }
+  return out
+}
 function markSeen(id) {
   const t = threads.value.find(x => x.id === id)
-  seen[id] = (t?.updatedAt) || new Date().toISOString()
+  const at = (t?.updatedAt) || new Date().toISOString()
+  seen[id] = at
+  // 失败/停止保留到「用户打开过这条会话」为止：记下确认时刻，末轮比它早就不再亮。
+  // 用服务端的 updatedAt（≈ 末轮落盘时刻），不拿本机时钟——两端时差会让提示赖着不走。
+  seenTurn[id] = at
   // 只留当前还存在的会话，别的设备/重装后不留脏键（prefs 单值上限 8KB）
   const live = new Set(threads.value.map(x => x.id))
   for (const k of Object.keys(seen)) if (!live.has(k)) delete seen[k]
+  for (const k of Object.keys(seenTurn)) if (!live.has(k)) delete seenTurn[k]
   setPref(SEEN_KEY, JSON.stringify(seen))
+  setPref(SEEN_TURN_KEY, JSON.stringify(seenTurn))
 }
 function isUnread(t) {
   if (t.id === currentId.value) return false
@@ -212,6 +231,36 @@ function generating(id) {
   const t = threads.value.find(x => x.id === id)
   return !!t && (t.state === 'running' || t.state === 'queued')
 }
+
+// statusFor 把服务端事实（state / lastTurn / pendingApprovals）+ 本端事件流 +
+// 已确认终态合成一个展示状态。列表、分组头、会话头都从这一份走，模板里不再
+// 拼条件——两端一致靠的就是这里只有一份判定。
+function statusFor(t, ignoreSeen = false) {
+  if (!t) return statusOf({ thread: {} })
+  const st = states[t.id]
+  return statusOf({
+    thread: t,
+    live: st ? { streaming: st.phase === 'streaming', queued: !!(st.queue && st.queue.length) } : null,
+    approvals: t.pendingApprovals || 0,
+    unread: t.id !== currentId.value && isUnread(t),
+    seenTurnAt: ignoreSeen ? '' : (seenTurn[t.id] || ''),
+  })
+}
+// 分组头/导航角标的汇总：同一会话只按最高优先级的那个状态计一次。
+function wsSummary(id) { return summarize(wsThreadsWithOrder(id).map(statusFor)) }
+// 会话头不按「已确认」收起终态：用户正看着这一轮，失败/停止正是他要的信息，
+// 旁边还带着重试。列表行才需要「打开过就不亮」。
+const curStatus = computed(() => (current.value ? statusFor(current.value, true) : null))
+// 执行中已用时：服务端给了本轮开始时刻就按它算，每秒刷新一次；别自己起停表，
+// 切到别的会话再切回来还要对得上。
+const nowMs = ref(Date.now())
+const curElapsed = computed(() => {
+  const t = current.value
+  if (!t || !curStatus.value || curStatus.value.id !== 'running') return 0
+  const start = t.turnStartedAt ? Date.parse(t.turnStartedAt) : 0
+  if (!start) return 0
+  return Math.max(0, (nowMs.value - start) / 1000)
+})
 
 /* 会话能力（统一清单）：后端把 configOptions 与协议原生 models/modes 归一成
    Capability 列表（kind=model/thought_level/approval_mode/other），切换按
@@ -373,14 +422,6 @@ const currentWs = computed(() => workspaces.value.find(w => w.id === currentWsId
 const enabled = computed(() => !!(acp.value && acp.value.enabled))
 const canSend = computed(() => !!input.value.trim() || pendingImages.value.length > 0)
 const stateLabel = { idle: '空闲', running: '对话中', interrupted: '已中断', orphaned: 'agent 已删除' }
-// 轮次结束原因：agent 给的是协议里的英文枚举，直接摊在轮末脚注上没人看得懂，
-// 中文是对用户唯一有意义的说法（「已中断」比 "cancelled" 一眼就知道发生了什么）。
-const STOP_LABEL = { cancelled: '已中断', max_tokens: '达到输出上限',
-  refusal: '模型拒绝回答', error: '本轮失败', paused: '已暂停',
-  // interrupted：进程退出/服务重启把这一轮带走了（服务端还原的历史，
-  // 见 internal/acp/inflight.go）。别显示英文原样。
-  interrupted: '进程退出中断' }
-function stopText(s) { return STOP_LABEL[s] || s }
 
 // 工作区 → 会话的两级栏。排序按主流 agent 工具的项目栏习惯：置顶优先，其余按
 // 组内最近活动（会话的最新 updatedAt，没有会话就用工作区自身时间）倒序；
@@ -424,8 +465,6 @@ function visibleSessions(ws) {
 }
 // 超出预览条数的会话数：展开后也要保留这个数，底部的开关才不会消失（否则收不回去）。
 function overflowCount(ws) { return Math.max(0, wsThreadsWithOrder(ws.id).length - SESSION_PREVIEW) }
-function wsGenerating(id) { return wsThreadsWithOrder(id).filter(t => generating(t.id)).length }
-function wsUnread(id) { return wsThreadsWithOrder(id).filter(isUnread).length }
 // 「最近更新」视图：跨工作区摊平，行上标出它属于哪个工作区
 const recentThreads = computed(() => threads.value
   .slice()
@@ -474,12 +513,26 @@ onMounted(() => {
   stopKeep = createFootScrollKeep(() => scroller.value, () => footEl.value)
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onKey)
+  // 执行中用时（侧栏/会话头）：每秒一跳，只在页面可见时跑。
+  tickTimer = setInterval(() => {
+    if (document.visibilityState !== 'hidden') nowMs.value = Date.now()
+  }, 1000)
+  // 列表新鲜度：别的设备在跑什么，本端没订阅那些会话，靠事件驱动看不到。
+  // 15s 轻刷一次列表（页签不可见时不动），比给每条会话开一条 SSE 便宜得多。
+  pollTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    if (store.view === 'agent') load()
+  }, 15000)
 })
 onBeforeUnmount(() => {
   if (stopKeep) { stopKeep(); stopKeep = null }
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onKey)
 })
+let tickTimer = null
+let pollTimer = null
 
 /* 「添加」弹窗：与主会话同款交互（外点/Esc 关闭），agent 只保留添加图片一项 */
 const popOpen = ref(false)
@@ -537,6 +590,8 @@ async function load() {
     threads.value = r.threads || []
     workspaces.value = r.workspaces || []
     acp.value = r.acp || { enabled: false, agents: [] }
+    // 角标/托盘与列表同源：服务端算好的 summary 直接写进全局。
+    setActivity(r.summary || summarizeThreads(threads.value))
     loaded.value = true
     loadError.value = ''
     // 会话在别处被删了：本机这一轮没有落点了，中断它并收起缓冲
@@ -594,7 +649,13 @@ async function load() {
 // 投影里的 blocks 是这一轮的时间线留档（思考/工具/正文）：有就按它还原过程
 // 行，没有（旧数据、留档之前的会话）才退回「只有正文」——别把旧会话也画成
 // 有过程的样子。
+//
+// 覆盖时会把本机在途那一轮的尾巴接回去：投影要轮末才落这一轮，而重拉可能
+// 正好发生在刚提交的几百毫秒里（服务端还回 idle）。整段清掉的话，提问与
+// 「正在回答」一起消失，用户只看到上一次的回答——排队自动发出的那条尤其
+// 容易撞上（见 staleEnd）。判重只看文本：投影里已经有同一句就不再接。
 function applyThreadMessages(st, list) {
+  const tail = inFlightTail(st)
   st.messages.length = 0
   for (const e of list) {
     if (e.role === 'user') {
@@ -609,6 +670,19 @@ function applyThreadMessages(st, list) {
         turn: (e.in || e.out || e.ms) ? { in: e.in, out: e.out, ms: e.ms, stopped: e.stopped } : null })
     }
   }
+  if (!tail.length) return
+  const dup = list.some(e => e.role === 'user' && (e.text || '') === (tail[0].text || ''))
+  if (!dup) st.messages.push(...tail)
+}
+
+// inFlightTail 取本机在途那一轮的消息段（从最后一条 user 起，含占位气泡与
+// 已经流出的回答）；不在跑或没有提问时返回空。
+function inFlightTail(st) {
+  if (st.phase !== 'streaming') return []
+  for (let i = st.messages.length - 1; i >= 0; i--) {
+    if (st.messages[i].role === 'user') return st.messages.slice(i)
+  }
+  return []
 }
 
 // loadThreadMessages 重拉某会话的历史（resync 用：事件缺口过大时全量重来）。
@@ -1210,6 +1284,15 @@ function dropTyping(st) {
   if (i >= 0) st.messages.splice(i, 1)
 }
 
+// staleEnd 判断一条收尾帧是不是「已经讲过的旧轮次」：订阅从投影序号续起时，
+// 服务端会把上一轮的 turn.end 重放一次。只认本端记着的当前轮——两边都有 id 且
+// 对不上才算旧帧；认不出来时按新帧处理，保持老行为。
+function staleEnd(st, ev) {
+  const ended = (ev && ev.turnId) || ''
+  const known = st.runningTurnId || st.turnId
+  return !!(ended && known && ended !== known)
+}
+
 // onThreadEvent 把事件交给共享翻译层：与聊天页、手机端同一条渲染路径。
 function onThreadEvent(tid, ev) {
   const st = states[tid]
@@ -1243,8 +1326,16 @@ function onThreadEvent(tid, ev) {
       refreshThreadList(tid)
     },
     onEnd: (bot, ev2) => {
+      if (staleEnd(st, ev2)) {
+        // 订阅从投影序号续起时，上一轮的收尾帧会再重放一次。它不能给刚由
+        // pumpQueue 放出去的新一轮归位：那会把 phase 打回 idle，随后的投影覆盖
+        // 就把「刚发出的排队提问」冲掉（用户看到气泡没打印出来）。只刷列表。
+        refreshThreadList(tid)
+        return
+      }
       st.phase = 'idle'
       st.runningTurnId = ''
+      st.turnId = ''
       if (ev2 && ev2.turn) turnTotals.set(tid, ev2.turn)
       // 本轮了结：把队列里下一条放出去。不调的话排队消息永远卡住，
       // 只能手动去点「暂停/继续发送队列」。
@@ -1257,6 +1348,7 @@ function onThreadEvent(tid, ev) {
     onError: (text, bot) => {
       st.phase = 'idle'
       st.runningTurnId = ''
+      st.turnId = ''
       if (bot) {
         bot.streaming = false
         if (!bot.text) bot.text = text
@@ -1379,8 +1471,23 @@ async function startTurn(owner, text, shots) {
   }
 }
 
-async function stop() {
-  const st = cur.value
+// retryLast 重发上一条提问：失败的那一轮常常一句就能重跑（进程冷启动、网络抖动）。
+// 图片按 URL 还原成上传 id，和正常发送走同一条提交链路。
+function retryLast() {
+  const owner = currentId.value
+  if (!owner) return
+  let q = null
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    if (messages.value[i].role === 'user') { q = messages.value[i]; break }
+  }
+  if (!q || !(q.text || '').trim()) { toast('没有可重发的提问', true); return }
+  const shots = (q.images || [])
+    .map(u => ({ id: String(u).split('/').pop(), url: u }))
+    .filter(s => s.id)
+  startTurn(owner, q.text, shots)
+}
+
+async function stop() {  const st = cur.value
   if (!currentId.value || !st) return
   // 优先用事件流确认的「正在跑的那一轮」：另一端点发起的轮本端没提交过，
   // 只有它知道 turnId；本端刚提交、turn.start 还没到时退回本端提交的 turnId。
@@ -1499,9 +1606,7 @@ function previewImages(urls, at = 0) {
               </span>
               <span class="meta">{{ wsName(t.workspaceId) }} · {{ t.agent }}{{ ago(t.updatedAt) ? ' · ' + ago(t.updatedAt) : '' }}</span>
             </span>
-            <span v-if="isUnread(t)" class="ws-unread" title="上次打开之后这条会话又有新动静">未读</span>
-            <span v-else-if="generating(t.id) && t.id !== currentId" class="ag-gen"
-                  title="这一轮还在后台跑，切到别的会话不会打断它">生成中</span>
+            <SessionStatusBadge :status="statusFor(t)" />
             <span class="ag-del" role="button" :aria-label="'删除 ' + (t.title || '会话')"
                   title="删除会话" @click.stop="askRemoveThread(t)">×</span>
           </div>
@@ -1520,13 +1625,19 @@ function previewImages(urls, at = 0) {
                   <span v-if="ws.pinned" class="ws-pin-mark" title="已置顶" aria-hidden="true">★</span>{{ ws.name }}</span>
                 <span class="meta">{{ ws.dirs.length }} 个文件夹 · {{ wsThreads(ws.id).length }} 条会话</span>
               </span>
-              <!-- 折叠着也要能看出这组里有事：缺文件夹、未读、还在生成 -->
+              <!-- 折叠着也要能看出这组里有事：缺文件夹、待处理、执行中、失败 -->
               <span v-if="missingDirs(ws).length" class="ws-warn"
                     :title="'有 ' + missingDirs(ws).length + ' 个源文件夹已被删除或移动，去「编辑工作区」看'">缺{{ missingDirs(ws).length }}</span>
-              <span v-if="ws.id !== currentWsId && wsUnread(ws.id)" class="ws-unread"
-                    :title="'该工作区有 ' + wsUnread(ws.id) + ' 条会话有未读新内容'">{{ wsUnread(ws.id) }} 未读</span>
-              <span v-if="ws.id !== currentWsId && wsGenerating(ws.id)" class="ag-gen"
-                    :title="'该工作区有 ' + wsGenerating(ws.id) + ' 条会话正在生成'">{{ wsGenerating(ws.id) }} 生成中</span>
+              <template v-if="ws.id !== currentWsId">
+                <span v-if="wsSummary(ws.id).running" class="ag-gen"
+                      :title="'该工作区有 ' + wsSummary(ws.id).running + ' 条会话正在执行'">{{ wsSummary(ws.id).running }} 执行中</span>
+                <span v-if="wsSummary(ws.id).needsYou" class="ws-wait"
+                      :title="'该工作区有 ' + wsSummary(ws.id).needsYou + ' 条会话在等你处理'">{{ wsSummary(ws.id).needsYou }} 待处理</span>
+                <span v-if="wsSummary(ws.id).failed" class="ws-fail"
+                      :title="'该工作区有 ' + wsSummary(ws.id).failed + ' 条会话上一轮失败'">{{ wsSummary(ws.id).failed }} 失败</span>
+                <span v-if="wsSummary(ws.id).fresh" class="ws-unread"
+                      :title="'该工作区有 ' + wsSummary(ws.id).fresh + ' 条会话有未读新内容'">{{ wsSummary(ws.id).fresh }} 未读</span>
+              </template>
               <!-- 新建会话与「…」并列：一行只留这两个动作，其余收进菜单 -->
               <button class="ib-btn ws-icon" :class="{ active: sessionFor === ws.id }"
                       :aria-label="'在 ' + ws.name + ' 新建会话'" title="新建会话（选 agent、可预设标题）"
@@ -1601,9 +1712,7 @@ function previewImages(urls, at = 0) {
                     <!-- 行上不铺路径：agent + 多久之前动过（完整目录在会话头部与「编辑工作区」里看） -->
                     <span class="meta">{{ t.agent }}{{ ago(t.updatedAt) ? ' · ' + ago(t.updatedAt) : '' }}</span>
                   </span>
-                  <span v-if="isUnread(t)" class="ws-unread" title="上次打开之后这条会话又有新动静">未读</span>
-                  <span v-else-if="generating(t.id) && t.id !== currentId" class="ag-gen"
-                        title="这一轮还在后台跑，切到别的会话不会打断它">生成中</span>
+                  <SessionStatusBadge :status="statusFor(t)" />
                   <span v-if="!selActive(ws.id)" class="ag-menu-wrap" @click.stop>
                     <button class="ib-btn ws-icon" :class="{ active: threadMenu === t.id }"
                             :aria-label="(t.title || '会话') + ' 的更多操作'" aria-haspopup="menu"
@@ -1718,6 +1827,14 @@ function previewImages(urls, at = 0) {
                  stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
           </button>
         </header>
+        <!-- 状态带：执行中给用时与停止，失败给原因与重试，待处理指向审批卡。
+             只在有状态时出现，空闲不占一行。 -->
+        <div v-if="curStatus && curStatus.id !== 'idle'" class="ag-statusbar" :class="'st-' + curStatus.tone" role="status">
+          <SessionStatusBadge :status="curStatus" :elapsed="curElapsed" />
+          <span v-if="curStatus.detail" class="ag-status-detail">{{ curStatus.detail }}</span>
+          <button v-if="curStatus.id === 'running'" class="btn sm" type="button" @click="stop">停止</button>
+          <button v-else-if="curStatus.id === 'failed'" class="btn sm" type="button" @click="retryLast">重试</button>
+        </div>
         <p v-if="STATE_HINT[current.state]" class="ag-hint">{{ STATE_HINT[current.state] }}</p>
         <div ref="scroller" class="ag-scroller">
           <div id="msgList">
@@ -1747,8 +1864,10 @@ function previewImages(urls, at = 0) {
                     <span class="tc-more">{{ m.changes.revertedAt ? '已还原 · 查看' : '查看' }}</span>
                   </button>
                   <div v-if="m.turn || (!m.streaming && answerText(m.blocks))" class="turn-foot">
-                    <div v-if="m.turn" class="turn-total">
-                      {{ turnTotalText(m.turn) }}<template v-if="m.turn.stopped && m.turn.stopped !== 'end_turn'"> · {{ stopText(m.turn.stopped) }}</template>
+                    <div class="turn-meta">
+                      <span v-if="turnOutcome(m)" class="turn-outcome" :class="'st-' + turnOutcome(m).tone">{{ turnOutcome(m).label }}</span>
+                      <span v-else-if="!m.streaming && i === messages.length - 1" class="turn-outcome st-ok">完成</span>
+                      <span v-if="m.turn" class="turn-total">{{ turnTotalText(m.turn) }}</span>
                     </div>
                     <div v-if="!m.streaming" class="msg-acts">
                       <button class="copy-btn" type="button" title="记到项目记忆"
@@ -1763,6 +1882,9 @@ function previewImages(urls, at = 0) {
                   </div>
                 </div>
                 <div v-else class="msg-col">
+                  <!-- 来源与排队：另一端发来 / 还在等前一轮跑完，两者都要说清，
+                       否则用户只看到一句「没回应」的提问。 -->
+                  <div v-if="m.remote" class="remote-tag">{{ m.device || '另一端' }}</div>
                   <!-- 附件排在气泡上方（同 ZCode）：图不进气泡，一排缩略图点开看原图。
                        只有服务端回得图（/api/upload/:id）才画；历史里图已丢失时退回
                        下面那行「📷 ×N」的文字提示，不把"有附件"伪装成"看得到图"。 -->
@@ -1776,6 +1898,8 @@ function previewImages(urls, at = 0) {
                     {{ m.text }}
                     <span v-if="m.imgCount && !(m.images && m.images.length)" class="meta"> 📷 ×{{ m.imgCount }}</span>
                   </div>
+                  <div v-if="m.queued" class="queued-chip">排队中</div>
+                  <div v-if="m.canceled" class="queued-chip">已取消</div>
                   <div class="msg-acts">
                     <CopyMessageButton :text="m.text" :kind="m.role === 'err' ? 'error' : 'question'" />
                   </div>
