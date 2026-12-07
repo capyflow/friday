@@ -93,7 +93,7 @@ onBeforeUnmount(() => {
               <p v-if="state.error" class="up-err">{{ state.error }}</p>
               <p v-if="state.stale" class="meta">网络检查失败，以上是上次缓存的结果。</p>
             </template>
-            <pre v-if="state.notes" class="up-notes">{{ state.notes }}</pre>
+            <pre v-if="state.notes && state.available !== false" class="up-notes">{{ state.notes }}</pre>
           </template>
         </template>
       </div>
