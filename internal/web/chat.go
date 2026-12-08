@@ -80,6 +80,11 @@ type Chat struct {
 	// 落盘那一刻之前广播出去的事件都已在历史里。客户端按它续订——历史之后、
 	// 订阅之前发生的事件（另一端正在跑的那一轮）由服务端重放补齐。
 	coveredSeq map[string]int64
+	// turnLog 记每条会话「正在跑的那一轮」已广播出去的事件（会话 key → 事件）。
+	// 轮次进行中打开或重连的客户端靠它补齐轮内已发生的内容：事件总线的环形缓冲
+	// 只有 200 条，一个长轮次能发出几百上千条事件，历史覆盖序号又要到轮末才推进
+	// ——只靠缓冲补，中途加入的客户端永远补不齐（resync 循环）。轮末即清。
+	turnLog map[string][]eventbus.Event
 }
 
 // EnablePlans 打开计划模式（规划轮 + 步骤执行器）。
@@ -120,6 +125,7 @@ func New(brain *agent.Brain, uploadsDir, pausedFile string) *Chat {
 		dispatching: map[string]bool{},
 		paused:      map[string]*PausedTurn{},
 		coveredSeq:  map[string]int64{},
+		turnLog:     map[string][]eventbus.Event{},
 	}
 	c.sweepUploads()
 	c.loadPaused()
@@ -476,7 +482,9 @@ func (c *Chat) dispatch(key string) {
 }
 
 // publish 往事件总线投一条事件（总线未装配时静默跳过：它是可选的同步通道，
-// 不该让它阻断一轮对话本身）。
+// 不该让它阻断一轮对话本身）。带 turnID 的事件同时记进 turnLog（见 Chat.turnLog）：
+// 轮次进行中打开会话的客户端靠它整段补齐轮内已发生的内容。先发布拿到 seq 再入账，
+// LiveTurn 读到的序号短暂领先累积内容时，差额由总线缓冲重放补齐，不缺不重。
 func (c *Chat) publish(key, typ, turnID string, origin eventbus.Origin, data map[string]any) {
 	c.mu.Lock()
 	bus := c.bus
@@ -487,7 +495,39 @@ func (c *Chat) publish(key, typ, turnID string, origin eventbus.Origin, data map
 	if data == nil {
 		data = map[string]any{}
 	}
-	bus.Publish(key, typ, turnID, origin, data)
+	seq := bus.Publish(key, typ, turnID, origin, data)
+	if turnID != "" {
+		c.mu.Lock()
+		c.turnLog[key] = append(c.turnLog[key], eventbus.Event{
+			Seq: seq, Type: typ, TurnID: turnID,
+			ClientID: origin.ClientID, Device: origin.Device,
+			Session: key, Data: data, At: time.Now(),
+		})
+		c.mu.Unlock()
+	}
+}
+
+// LiveTurn 返回这条会话「正在跑的那一轮」已广播出去的事件，与该会话最近一次
+// 广播的事件序号。has=false 表示此刻没有进行中的轮次（调用方退回历史覆盖序号）。
+//
+// 客户端拉完这批事件按 seq 续订，服务端从总线缓冲重放 >seq 的事件——
+// 累积内容与订阅游标的衔接处不缺也不重。
+func (c *Chat) LiveTurn(key string) ([]eventbus.Event, int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	evs := c.turnLog[key]
+	var seq int64
+	if c.bus != nil {
+		seq = c.bus.CurrentSeq(key)
+	}
+	return evs, seq, len(evs) > 0
+}
+
+// clearTurnLog 清掉这条会话的轮内事件累积（轮次收尾后调用）。
+func (c *Chat) clearTurnLog(key string) {
+	c.mu.Lock()
+	delete(c.turnLog, key)
+	c.mu.Unlock()
 }
 
 // CoveredSeq 返回这条会话的历史覆盖到的事件序号（还没跑过轮次就是 0）。
@@ -562,6 +602,9 @@ func (c *Chat) runTurn(key string, t *queuedTurn) {
 
 	rctx, cancel := context.WithCancel(logx.WithID(context.Background(), logx.NextID()))
 	defer cancel()
+	// 轮次收尾后清掉轮内事件累积（defer 晚于收尾事件 turn.end 的发布，最后一条
+	// 也包含在累积里）：轮次结束后客户端从历史 + 历史覆盖序号就能拿到全部内容。
+	defer c.clearTurnLog(key)
 	rctx = agent.WithSessionKey(rctx, key)
 	rctx = agent.WithOrigin(rctx, agent.OriginWeb)
 

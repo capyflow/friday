@@ -176,6 +176,60 @@ func TestRunsAreKeyedByTurnID(t *testing.T) {
 	}
 }
 
+// TestLiveTurnServesInflightEvents 轮次进行中 LiveTurn 返回已广播的事件与最新
+// 序号，轮末清空：中途打开/重连的客户端靠它补齐轮内已发生的内容——长轮次的
+// 事件远超总线 200 条环形缓冲，历史覆盖序号又要到轮末才推进，只靠缓冲重放
+// 永远补不齐（resync 循环）。
+func TestLiveTurnServesInflightEvents(t *testing.T) {
+	bus := eventbus.New(0, 0)
+	c := newSyncChat(t, bus)
+	sub, _, _ := bus.Subscribe("web", 0)
+	defer sub.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.runTurn("web", &queuedTurn{id: "t1", question: "你好", enqueuedAt: time.Now()})
+	}()
+
+	var events []eventbus.Event
+	var seq int64
+	var has bool
+	deadline := time.After(5 * time.Second)
+	for {
+		events, seq, has = c.LiveTurn("web")
+		types := map[string]bool{}
+		for _, ev := range events {
+			types[ev.Type] = true
+		}
+		if has && seq > 0 && types[eventbus.TypeDelta] {
+			break
+		}
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == eventbus.TypeTurnEnd {
+				t.Fatal("轮次已收尾还没等到轮内累积")
+			}
+		case <-deadline:
+			t.Fatal("没等到轮内累积")
+		}
+	}
+	types := map[string]bool{}
+	for _, ev := range events {
+		if ev.Seq == 0 {
+			t.Fatalf("事件 %s 缺 seq", ev.Type)
+		}
+		types[ev.Type] = true
+	}
+	if !types[eventbus.TypeUserMessage] || !types[eventbus.TypeDelta] {
+		t.Fatalf("轮内累积不全: %v", types)
+	}
+	<-done
+	if _, _, has := c.LiveTurn("web"); has {
+		t.Fatal("轮末应清空轮内累积")
+	}
+}
+
 // TestPauseSceneKeptPerSession 暂停现场按会话各存一份：在 A 会话暂停的，
 // 不能在 B 会话点继续。
 func TestPauseSceneKeptPerSession(t *testing.T) {

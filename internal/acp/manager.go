@@ -481,6 +481,13 @@ type Manager struct {
 	// 补齐，否则「另一端正在跑的那一轮」的提问与已产出的回答会整段丢。
 	// 只在内存里——事件总线本身也是内存态，进程一重启缓冲就没了。
 	projSeqs map[string]int64
+	// turnLog 记每条会话「正在跑的那一轮」已广播出去的事件（session key → 事件，
+	// 从 user.message / turn.start 起到轮末收尾止）。轮次进行中打开或重连的
+	// 客户端靠它补齐轮内已发生的内容：事件总线的环形缓冲只留 200 条，而一个
+	// 长轮次（工具型 agent 跑十几分钟）能发出几百上千条事件，投影又要到轮末
+	// 才落盘——只用缓冲补，中途加入的客户端永远补不齐（resync 循环）。
+	// 这里的累积不受缓冲上限约束，轮末即清，内存峰值与单轮事件量同阶。
+	turnLog map[string][]eventbus.Event
 	// turnCancels 是在跑轮次的取消句柄（threadID → cancel）：内核关闭时
 	// 统一中止，不留悬挂的 goroutine。
 	turnCancels map[string]context.CancelFunc
@@ -937,6 +944,7 @@ func NewManager(cfgFn func() config.AcpConfig, approver *approval.Queue, path st
 		locks:       map[string]*sync.Mutex{},
 		seqs:        map[string]int64{},
 		projSeqs:    map[string]int64{},
+		turnLog:     map[string][]eventbus.Event{},
 		turnCancels: map[string]context.CancelFunc{},
 		path:        path,
 		cfgFn:       cfgFn,
@@ -1724,6 +1732,9 @@ func (m *Manager) Bus() *eventbus.Bus {
 //
 // 没装配总线时静默跳过（返回 0）：事件总线是可选的同步通道，不该让它
 // 阻断一轮对话本身。
+//
+// ACP 会话的事件同时记进 turnLog（见 Manager.turnLog）：轮次进行中打开
+// 会话的客户端靠它整段补齐轮内已发生的内容。
 func (m *Manager) publish(session, typ, turnID string, origin eventbus.Origin, data any) int64 {
 	m.mu.Lock()
 	bus := m.bus
@@ -1734,8 +1745,55 @@ func (m *Manager) publish(session, typ, turnID string, origin eventbus.Origin, d
 	seq := bus.Publish(session, typ, turnID, origin, data)
 	m.mu.Lock()
 	m.seqs[session] = seq
+	if strings.HasPrefix(session, "acp:") {
+		m.turnLog[session] = append(m.turnLog[session], eventbus.Event{
+			Seq: seq, Type: typ, TurnID: turnID,
+			ClientID: origin.ClientID, Device: origin.Device,
+			Session: session, Data: data, At: time.Now(),
+		})
+	}
 	m.mu.Unlock()
 	return seq
+}
+
+// LiveTurn 返回这条会话「正在跑的那一轮」已广播出去的事件，与该会话最近一次
+// 广播的事件序号。has=false 表示此刻没有进行中的轮次（调用方退回投影序号）。
+//
+// 事件与序号在同一把锁里取出，必然配套：客户端拉完这批事件按 seq 续订，
+// 服务端从总线缓冲重放 >seq 的事件，衔接处不缺也不重。
+func (m *Manager) LiveTurn(id string) (events []eventbus.Event, seq int64, has bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := acpSession(id)
+	seq = m.seqs[session]
+	events = m.turnLog[session]
+	return events, seq, len(events) > 0
+}
+
+// clearTurnLog 清掉这条会话的轮内事件累积（轮次收尾后调用）。
+func (m *Manager) clearTurnLog(id string) {
+	m.mu.Lock()
+	delete(m.turnLog, acpSession(id))
+	m.mu.Unlock()
+}
+
+// dropStaleTurnLog 清掉这条会话里不属于 turnID 的轮内事件累积：上一轮异常
+// 残留（收尾清理没跑成）、turn.queued（排队事件没有 turnId，那一轮也没真正
+// 开跑）。属于 turnID 本身的事件（SubmitTurn 预先广播的 user.message）保留。
+func (m *Manager) dropStaleTurnLog(id, turnID string) {
+	m.mu.Lock()
+	session := acpSession(id)
+	evs := m.turnLog[session]
+	kept := evs[:0:0]
+	for _, ev := range evs {
+		if ev.TurnID == turnID {
+			kept = append(kept, ev)
+		}
+	}
+	if len(kept) != len(evs) {
+		m.turnLog[session] = kept
+	}
+	m.mu.Unlock()
 }
 
 // currentSeq 返回这条会话最近一次广播出去的事件序号（没有则 0）。
@@ -2191,6 +2249,10 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	if !ok {
 		return TurnResult{}, fmt.Errorf("未找到 thread %s", id)
 	}
+	// 新一轮从干净的累积开始：清掉上一轮异常残留或 turn.queued 这类没开跑就
+	// 终止的事件（正常情况下上一轮收尾时已清过）。只清不属于本轮的累积——
+	// SubmitTurn 已在进 sendTurn 前广播了本轮的 user.message，别把它抹掉。
+	m.dropStaleTurnLog(id, turnID)
 	agentCfg, avail := c.Agent(th.Agent)
 	if !avail {
 		return TurnResult{}, fmt.Errorf("thread 绑定的智能体 %q 已删除或停用", th.Agent)
@@ -2603,6 +2665,10 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 			"turn": turn,
 		})
 	}
+	// 这一轮的正文已全部落进投影，累积的轮内事件也随之作废：中途打开的客户端
+	// 从投影 + 投影序号就能拿到全部内容。放在收尾事件之后：最后一条（turn.end /
+	// turn.error）也包含在内，客户端按最后的序号续订不会重放它。
+	m.clearTurnLog(id)
 	return result, runErr
 }
 
@@ -2757,13 +2823,39 @@ func (m *Manager) ensureProc(id string) (*live, *Thread, func(), error) {
 // Capabilities 返回该 thread 当前会话的统一能力清单（归一化，见 options.go）。
 // 协议里没有「未建会话先查列表」的方法，会话不在时这里会拉起 agent 建会话
 // ——列表是静态配置（agent 装好后不变），进程随后照常空闲回收。
+//
+// 快路径：会话已建且能力清单已缓存时直接读缓存返回，**不拿 thread 串行锁**
+// ——锁被运行中的轮次整轮持有（Send 与读接口互斥的既有语义），拿锁就意味着
+// 一轮跑多久、GET /options 就要挂多久（procLockWait 超时后 400），前端
+// 「配置加载中」在长轮次期间永远转不完。缓存的刷新点（会话响应、
+// config_options_update 推送、切换响应）都不经过这把锁，读它是安全的。
 func (m *Manager) Capabilities(id string) ([]Capability, error) {
+	if caps, ok := m.cachedCapabilities(id); ok {
+		return caps, nil
+	}
 	lv, _, unlock, err := m.ensureProc(id)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 	return normalizeCapabilities(lv.getOptions(), lv.getModelState(), lv.getModeState()), nil
+}
+
+// cachedCapabilities 在不碰 thread 串行锁的前提下读会话能力缓存。
+// 会话未建立或清单还没缓存过（optMu 下的切片为空）时返回 ok=false，调用方
+// 走 ensureProc 全流程。
+func (m *Manager) cachedCapabilities(id string) ([]Capability, bool) {
+	m.mu.Lock()
+	lv := m.live[id]
+	m.mu.Unlock()
+	if lv == nil {
+		return nil, false
+	}
+	opts := lv.getOptions()
+	if len(opts) == 0 {
+		return nil, false
+	}
+	return normalizeCapabilities(opts, lv.getModelState(), lv.getModeState()), true
 }
 
 // SetCapability 切换某项能力的取值（如 id=model, value=gpt-6.1-sol）：

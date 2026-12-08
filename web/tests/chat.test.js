@@ -978,7 +978,10 @@ describe('主会话的订阅游标', () => {
     expect(es().url).toContain('since=42')
   })
 
-  it('resync 后重拉历史并按新游标重订', async () => {
+  it('resync 后重拉历史并按服务端建议的序号重订', async () => {
+    // resync 帧带着服务端的当前序号（99）：历史覆盖序号（7）落在环形缓冲之外时
+    // 按它续订必然再次 resync——必须直接采用服务端建议的序号，白跑一轮的
+    // resync 循环就是这么来的（长轮次中途打开的端永远补不齐）。
     api.mockImplementation(async (method, url) => {
       if (String(url).startsWith('/api/chat/history')) return { messages: [], seq: 7 }
       return { messages: [], message: '已清除' }
@@ -986,6 +989,23 @@ describe('主会话的订阅游标', () => {
     await mountChat()
     const before = globalThis.__esAll().length
     es().push({ type: 'resync', seq: 99 })
+    await flushPromises()
+    await flushPromises()
+    await flushPromises()
+    expect(globalThis.__esAll().length).toBeGreaterThan(before)
+    expect(globalThis.__esLast().url).toContain('since=99')
+  })
+
+  it('不带序号的 resync（缺口检测）重订时不退到 0', async () => {
+    // 缺口检测的 resync 没有 seq：此时用历史覆盖序号重订，但绝不能退到 0——
+    // since=0 订阅会跳过缓冲里的全部补发，缺口那一段就永远丢了。
+    api.mockImplementation(async (method, url) => {
+      if (String(url).startsWith('/api/chat/history')) return { messages: [], seq: 7 }
+      return { messages: [], message: '已清除' }
+    })
+    await mountChat()
+    const before = globalThis.__esAll().length
+    es().push({ type: 'delta', seq: 30, turnId: 't1', delta: 'x' }) // 跳号 → 缺口检测
     await flushPromises()
     await flushPromises()
     await flushPromises()

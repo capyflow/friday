@@ -23,7 +23,7 @@ import { turnTotalText, answerText, histBlocks, turnOutcome } from '../blocks.js
 import { feedRate, fmtRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
-import { applyEvent } from '../turnevents.js'
+import { applyEvent, replayLiveTurn } from '../turnevents.js'
 import { ago, fmtTokens } from '../format.js'
 import { getPref, setPref } from '../prefs.js'
 import { store, toast } from '../store.js'
@@ -699,6 +699,9 @@ async function loadThreadMessages(tid) {
     const serverRunning = r.thread.state === 'running' || r.thread.state === 'queued'
     if (!(st.phase === 'streaming' && serverRunning)) {
       applyThreadMessages(st, r.thread.messages || [])
+      // 有轮次正在跑时，服务端随投影带回轮内已广播的事件：按序回放补齐轮内
+      // 已发生的内容，再按返回的 seq 订阅——衔接处不缺不重（见 reloadThread）。
+      replayLiveTurn(r.liveTurn && r.liveTurn.events, threadEventCtx(tid), st.messages)
       if (!serverRunning) {
         st.phase = 'idle'
         st.runningTurnId = ''
@@ -724,9 +727,11 @@ const resyncFloor = new Map()
 async function reloadThread(tid, serverSeq) {
   const projSeq = await loadThreadMessages(tid)
   const floor = resyncFloor.get(tid) || 0
-  // 游标取「投影覆盖到的序号」与服务端当前序号里较大的那个：投影之后的事件要重放
-  // 补齐；缓冲已过期、服务端补不了的那段（序号更早）只能跳过。
-  const from = projSeq > floor ? projSeq : (serverSeq || 0)
+  // 服务端在 resync 帧里带了当前序号时优先用它：投影序号落在环形缓冲之外时
+  // 按它续订必然再次 resync（白跑一轮，缺口还在扩大）。没有 seq 的 resync
+  // （缺口检测）用投影序号，但不得低于已用过的游标——绝不能退到 0：退到 0
+  // 订阅会跳过缓冲里的全部补发，缺口那一段就永远丢了。
+  const from = serverSeq > 0 ? serverSeq : Math.max(projSeq, floor)
   resyncFloor.set(tid, from)
   unsubscribeThread(tid, true)
   subscribeThread(tid, from)
@@ -764,6 +769,10 @@ async function select(id) {
       const serverRunning = r.thread.state === 'running' || r.thread.state === 'queued'
       if (!(st.phase === 'streaming' && serverRunning)) {
         applyThreadMessages(st, r.thread.messages || [])
+        // 有轮次正在跑时，服务端随投影带回轮内已广播的事件：按序回放补齐轮内
+        // 已发生的内容（另一端正在跑的那轮不再只剩「生成中」），再按返回的 seq
+        // 订阅，衔接处不缺不重。
+        replayLiveTurn(r.liveTurn && r.liveTurn.events, threadEventCtx(id), st.messages)
         if (!serverRunning) {
           st.phase = 'idle'
           st.runningTurnId = ''
@@ -1295,16 +1304,12 @@ function staleEnd(st, ev) {
   return !!(ended && known && ended !== known)
 }
 
-// onThreadEvent 把事件交给共享翻译层：与聊天页、手机端同一条渲染路径。
-function onThreadEvent(tid, ev) {
+// threadEventCtx(tid) 构造共享翻译层的回调集：实时事件（onThreadEvent）与
+// 轮内累积回放（replayLiveTurn）共用同一份，渲染出的时间线必然一致。
+function threadEventCtx(tid) {
   const st = states[tid]
-  if (!st) return
-  // 有内容落地就撤掉占位气泡；turn.start 只是「agent 接活了」，这之后才是
-  // 等首字的空窗，占位还得留着。
-  if (ev && ['delta', 'thinking', 'step', 'plan', 'paused', 'turn.end', 'turn.error', 'turn.canceled'].includes(ev.type)) {
-    dropTyping(st)
-  }
-  applyEvent(ev, {
+  if (!st) return null
+  return {
     messages: st.messages,
     mine: clientId,
     // 只造不 push：turnevents 的 botFor 负责挂上去（这里再 push 会渲染两份）。
@@ -1372,7 +1377,20 @@ function onThreadEvent(tid, ev) {
     // 状态行就长在「输入中」气泡里（启动 agent / 重接会话 / 连接中断重试）。
     onStatus: text => { if (text && st.typing) st.typing.label = text },
     onRemoteUser: () => scrollAfterRender(),
-  })
+  }
+}
+
+// onThreadEvent 把事件交给共享翻译层：与聊天页、手机端同一条渲染路径。
+function onThreadEvent(tid, ev) {
+  const st = states[tid]
+  if (!st) return
+  // 有内容落地就撤掉占位气泡；turn.start 只是「agent 接活了」，这之后才是
+  // 等首字的空窗，占位还得留着。
+  if (ev && ['delta', 'thinking', 'step', 'plan', 'paused', 'turn.end', 'turn.error', 'turn.canceled'].includes(ev.type)) {
+    dropTyping(st)
+  }
+  const ctx = threadEventCtx(tid)
+  if (ctx) applyEvent(ev, ctx)
 }
 
 // subscribeThread 订阅某会话的事件流。已订阅则不重复订阅。

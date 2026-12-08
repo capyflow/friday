@@ -244,6 +244,18 @@ func (s *Server) handleChatHistory(ctx *vhttp.Context) error {
 	// seq 是「历史覆盖到的事件序号」：客户端按它续订，历史之后、订阅之前发生的
 	// 事件（另一端正在跑的那一轮）由服务端重放补齐。
 	body := map[string]any{"session": key, "messages": out, "seq": s.chat.CoveredSeq(key)}
+	// 有轮次正在跑时改用「轮内累积」：环形缓冲只有 200 条，长轮次的事件远超缓冲，
+	// 历史覆盖序号落在缓冲之外——按它续订必然 resync 循环。累积不受缓冲上限约束，
+	// seq 推进到最近一次广播，客户端拉完这批事件按 seq 续订，衔接处不缺不重。
+	events, seq, has := s.chat.LiveTurn(key)
+	if has {
+		frames := make([]map[string]any, 0, len(events))
+		for _, ev := range events {
+			frames = append(frames, eventFrame(ev))
+		}
+		body["seq"] = seq
+		body["liveTurn"] = map[string]any{"events": frames}
+	}
 	if pt := s.chat.PausedTurn(key); pt != nil {
 		body["paused"] = pt
 	}

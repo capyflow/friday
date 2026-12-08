@@ -3913,3 +3913,117 @@ func TestProjectionSeqCoversLandedTurn(t *testing.T) {
 		t.Fatalf("投影序号不该覆盖到轮末事件：%d >= %d", got, endSeq)
 	}
 }
+
+// 轮次进行中打开会话的客户端靠「轮内累积」补齐已发生的内容（长轮次的事件远超
+// 总线 200 条环形缓冲，投影序号要轮末才推进——只靠缓冲重放永远补不齐）：
+// Send 跑的过程中 LiveTurn 返回本轮已广播的事件与最新序号；轮末清空，
+// 客户端改从投影 + 投影序号拿内容（见 Manager.turnLog）。
+func TestLiveTurnAccumulatesDuringTurn(t *testing.T) {
+	release := make(chan struct{})
+	f := &fakeAgent{promptScript: func(fc *fakeConn, sid string) string {
+		fc.w.notify("session/update", update(sid, "agent_message_chunk",
+			map[string]any{"content": textBlock("跑到一半")}))
+		<-release
+		return "end_turn"
+	}}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Send(context.Background(), th.ID, "慢慢跑", nil, TurnHooks{})
+		done <- err
+	}()
+
+	// 等提问、turn.start 与增量都广播出去（累积里齐了才算进行中可见）。
+	// Send 路径不广播 user.message（那是 SubmitTurn 的，在 sendTurn 之前）；
+	// 这里验证的是轮内过程事件的累积。
+	var events []eventbus.Event
+	var seq int64
+	var has bool
+	waitFor(t, 5*time.Second, "轮内累积", func() bool {
+		events, seq, has = m.LiveTurn(th.ID)
+		if !has {
+			return false
+		}
+		types := map[string]bool{}
+		for _, ev := range events {
+			types[ev.Type] = true
+		}
+		return types[eventbus.TypeTurnStart] && types[eventbus.TypeDelta]
+	})
+	if seq == 0 {
+		t.Fatal("轮内 seq 应已推进")
+	}
+	for _, ev := range events {
+		if ev.Seq == 0 {
+			t.Fatalf("轮内事件 %s 缺 seq", ev.Type)
+		}
+		if ev.TurnID == "" {
+			t.Fatalf("轮内事件 %s 缺 turnId", ev.Type)
+		}
+	}
+	// 同一时刻 GET 的视角：在途提问已补进投影视图（GetWithInflight），内容与
+	// LiveTurn 的回放配套——中途打开的端先回放事件再按 seq 续订，不缺不重。
+	if _, ok := m.GetWithInflight(th.ID); !ok {
+		t.Fatal("thread 丢失")
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	if _, _, has := m.LiveTurn(th.ID); has {
+		t.Fatal("轮末应清空轮内累积")
+	}
+	if m.ProjectionSeq(th.ID) == 0 {
+		t.Fatal("轮末投影序号应已推进")
+	}
+}
+
+// 能力清单快路径：会话已建且清单已缓存时，运行中的轮次不再阻塞 GET /options
+// （thread 串行锁被 Send 整轮持有，以前要等 procLockWait 超时才放行）。
+func TestCapabilitiesServesFromCacheWhileTurnRunning(t *testing.T) {
+	release := make(chan struct{})
+	f := &fakeAgent{configOptions: sessionOptions("builtin/a"), promptScript: func(fc *fakeConn, sid string) string {
+		fc.w.notify("session/update", update(sid, "agent_message_chunk",
+			map[string]any{"content": textBlock("占住串行锁")}))
+		<-release
+		return "end_turn"
+	}}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	// 先建会话并拿到一份能力清单缓存（确保快路径有东西可读）。
+	if _, err := m.Capabilities(th.ID); err != nil {
+		t.Fatalf("预热能力清单失败: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Send(context.Background(), th.ID, "慢慢跑", nil, TurnHooks{})
+		done <- err
+	}()
+	waitFor(t, 5*time.Second, "轮次占住串行锁", func() bool {
+		_, _, has := m.LiveTurn(th.ID)
+		return has
+	})
+
+	// 轮次在跑：快路径应立刻返回缓存，不等锁、不超时。
+	started := time.Now()
+	caps, err := m.Capabilities(th.ID)
+	if err != nil {
+		t.Fatalf("轮次进行中读能力清单失败: %v", err)
+	}
+	if len(caps) == 0 {
+		t.Fatal("缓存的能力清单不应为空")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("快路径不该等串行锁: %v", elapsed)
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+}

@@ -16,7 +16,7 @@ import SessionStatusBadge from '../components/SessionStatusBadge.vue'
 import { feedRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
-import { applyEvent } from '../turnevents.js'
+import { applyEvent, replayLiveTurn } from '../turnevents.js'
 import TimelineBlocks from '../components/TimelineBlocks.vue'
 import { onKeyboard } from './keyboard.js'
 import { approvalsFor } from '../approvals.js'
@@ -119,6 +119,9 @@ async function load() {
         text: m.text || '', blocks: histBlocks(m), turn: m.turn || null,
         streaming: false, paused: false, round: 0,
       }))
+      // 有轮次正在跑时，服务端随历史带回轮内已广播的事件：按序回放补齐，
+      // 再按返回的 seq 订阅（见 load 的 thread 分支说明）。
+      replayLiveTurn(r.liveTurn && r.liveTurn.events, eventCtx(), messages.value)
     } else {
       const r = await api('GET', '/api/acp/threads/' + props.thread.id)
       if (gen !== loadGen) return
@@ -143,6 +146,9 @@ async function load() {
       })
       const dup = hist.some(e => e.role === 'user' && (e.text || '') === (tail[0]?.text || ''))
       if (tail.length && !dup) messages.value.push(...tail)
+      // 有轮次正在跑时，服务端随投影带回轮内已广播的事件（不受环形缓冲上限约束）：
+      // 按序回放补齐轮内已发生的内容，再按返回的 seq 订阅——衔接处不缺不重。
+      replayLiveTurn(r.liveTurn && r.liveTurn.events, eventCtx(), messages.value)
     }
   } catch (e) { /* 拉取失败按空会话处理，输入框还在 */ }
   scrollBottom()
@@ -189,9 +195,10 @@ function sessionKey() {
 }
 
 // onEvent 把事件交给共享翻译层：移动端与桌面端同一条渲染路径。
-function onEvent(ev) {
-  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
-  applyEvent(ev, {
+// ctx 由 eventCtx 提供，轮内累积回放（replayLiveTurn）与实时事件共用同一份，
+// 渲染出的时间线必然一致。
+function eventCtx() {
+  return {
     messages: messages.value,
     mine: clientId,
     makeBot: () => reactive({ role: 'bot', text: '', streaming: true, paused: false, blocks: [], turn: null, round: 0 }),
@@ -241,7 +248,12 @@ function onEvent(ev) {
     },
     onStatus: text => { typing.value = text || '' },
     onRemoteUser: () => scrollBottom(),
-  })
+  }
+}
+
+function onEvent(ev) {
+  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
+  applyEvent(ev, eventCtx())
 }
 
 // onResync：缺口过大时全量重拉历史（宁可重拉，也不假装消息连续）。
@@ -267,7 +279,11 @@ let resyncFloor = 0
 // resyncSeq 非空是 resync 触发的重订。
 async function reload(resyncSeq) {
   await load()
-  const from = sinceSeq.value > resyncFloor ? sinceSeq.value : (resyncSeq || 0)
+  // 服务端在 resync 帧里带了当前序号时优先用它：投影序号落在环形缓冲之外时
+  // 按它续订必然再次 resync（白跑一轮，缺口还在扩大）。没有 seq 的 resync
+  // （缺口检测）用投影序号，但不得低于已用过的游标——绝不能退到 0：退到 0
+  // 订阅会跳过缓冲里的全部补发，缺口那一段就永远丢了。
+  const from = resyncSeq > 0 ? resyncSeq : Math.max(sinceSeq.value, resyncFloor)
   resyncFloor = from
   startEvents(from)
 }

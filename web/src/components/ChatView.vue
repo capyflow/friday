@@ -18,7 +18,7 @@ import { turnTotalText, answerText, pushText, histBlocks, turnOutcome } from '..
 import { feedRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
-import { applyEvent } from '../turnevents.js'
+import { applyEvent, replayLiveTurn } from '../turnevents.js'
 import { store, toast } from '../store.js'
 import TimelineBlocks from './TimelineBlocks.vue'
 import CopyMessageButton from './CopyMessageButton.vue'
@@ -181,11 +181,13 @@ async function loadHistory() {
   const version = messagesVersion
   let list = []
   let paused = null
+  let liveEvents = null // 轮内累积（服务端只在有轮次正在跑时带回，见 replayLiveTurn）
   try {
     const r = await api('GET', '/api/chat/history?session=' + MAIN_SESSION)
     list = r.messages || []
     paused = r.paused || null
     historySeq = r.seq || 0
+    liveEvents = (r.liveTurn && r.liveTurn.events) || null
   } catch (e) { /* 拉取失败按空会话处理 */ }
   if (disposed || version !== messagesVersion) return
   messages.splice(0, messages.length, ...list.map(m => ({
@@ -200,6 +202,10 @@ async function loadHistory() {
     phase.value = 'paused'
     pausedTurn.value = paused
   }
+  // 有轮次正在跑时，服务端随历史带回轮内已广播的事件：按序回放补齐轮内已发生
+  // 的内容（正文/思考/工具步骤），再按返回的 seq 订阅——衔接处不缺不重。
+  // 本机在途轮的半截气泡由 replayLiveTurn 撤掉，回放从头重建。
+  replayLiveTurn(liveEvents, eventCtx(), messages)
   if (messages.length) nextTick(() => stick(true))
 }
 
@@ -469,11 +475,10 @@ async function compactCtx() {
 }
 
 /* ---------- 事件订阅（双端同步的核心） ---------- */
-// onEvent 把一条事件交给共享翻译层 turnevents.js 处理：本端与另一端走同一条
-// 渲染路径，两端显示的时间线因此一致。
-function onEvent(ev) {
-  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
-  applyEvent(ev, {
+// eventCtx 构造共享翻译层的回调集：实时事件（onEvent）与轮内累积回放
+// （loadHistory 的 replayLiveTurn）共用同一份，渲染出的时间线必然一致。
+function eventCtx() {
+  return {
     messages,
     mine: clientId,
     // turnevents 的 botFor 会自己 push，这里只负责造一条空 bot 气泡。
@@ -515,7 +520,14 @@ function onEvent(ev) {
       if (bot) bot.rate = feedRate(bot, delta)
     },
     onStep: bot => { if (bot) nextTick(() => stick()) },
-  })
+  }
+}
+
+// onEvent 把一条事件交给共享翻译层 turnevents.js 处理：本端与另一端走同一条
+// 渲染路径，两端显示的时间线因此一致。
+function onEvent(ev) {
+  resyncFloor = 0 // 收到活事件：游标恢复正常，别再拿旧游标硬重订
+  applyEvent(ev, eventCtx())
   nextTick(() => stick())
 }
 
@@ -524,9 +536,11 @@ function onEvent(ev) {
 // 重拉完还要按新游标重订：光重拉不重订，缺口那一段仍然缺着。
 function onResync(seq) {
   loadHistory().then(() => {
-    // 游标取「历史覆盖到的序号」与服务端当前序号里较大的那个：历史之后的事件要
-    // 重放补齐；缓冲已过期、服务端补不了的那段（序号更早）只能跳过。
-    const from = historySeq > resyncFloor ? historySeq : (seq || 0)
+    // 服务端在 resync 帧里带了当前序号时优先用它：历史覆盖序号落在环形缓冲之外
+    // 时按它续订必然再次 resync（白跑一轮，缺口还在扩大）。没有 seq 的 resync
+    // （缺口检测）用历史覆盖序号，但不得低于已用过的游标——绝不能退到 0：
+    // 退到 0 订阅会跳过缓冲里的全部补发，缺口那一段就永远丢了。
+    const from = seq > 0 ? seq : Math.max(historySeq, resyncFloor)
     resyncFloor = from
     resubscribe(from)
   })

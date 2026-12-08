@@ -211,3 +211,24 @@ export function applyEvent(ev, ctx) {
     return
   }
 }
+
+// replayLiveTurn 回放服务端随历史/投影带来的「正在跑的那一轮」已广播的事件
+// （契约 §2.1 liveTurn）：正文、思考、工具步骤整段补齐，中途打开或重连的端
+// 不再受事件环形缓冲上限的约束。与实时事件走同一条 applyEvent 渲染路径，
+// 两端渲染必然一致。
+//
+// 回放前先撤掉本机同一轮的半截气泡（带 turnId 且还在流式的 bot 气泡）与
+// 输入占位：回放会从头重建这一轮，不撤的话已流出的那段文本会出现两遍。
+// 返回是否真的回放了（调用方据此判断服务端有没有带轮内累积）。
+export function replayLiveTurn(events, ctx, messages) {
+  const evs = Array.isArray(events) ? events : []
+  if (!evs.length) return false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'typing' || (m.role === 'bot' && m.turnId && m.streaming)) {
+      messages.splice(i, 1)
+    }
+  }
+  for (const ev of evs) applyEvent(ev, ctx)
+  return true
+}
