@@ -26,8 +26,14 @@ import (
 )
 
 const (
-	flushChars = 1200
-	flushEvery = 3 * time.Second
+	// flushChars/flushEvery 是输出缓冲的放行阈值：agent 的增量先进缓冲，
+	// 攒满 200 字符或隔 500ms 才投一次事件总线。值越小越接近逐字流，但事件
+	// 总线的会话缓冲只有 200 条（eventbus.go defaultBuffer），一轮长回答的
+	// delta 数不能把它挤穿——200 字符/条时 2 万字 ≈ 100 条 delta，留有余量。
+	// 体感：每半秒蹦一小段（模型 30-60 tok/s 时约一行），两段之间不再有
+	// 3 秒级的长停顿。
+	flushChars = 200
+	flushEvery = 500 * time.Millisecond
 )
 
 // TurnHooks 是一轮对话的对外回调（SSE 写出方注入；均可为 nil）。
