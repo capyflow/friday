@@ -133,6 +133,13 @@ type Thread struct {
 	// 用来避免同一会话里重复注入、目录变了则重新交代一遍。
 	BriefedSession string `json:"briefedSession,omitempty"`
 	BriefedDirs    string `json:"briefedDirs,omitempty"`
+	// SkillSentSession / SkillSentName 记"哪次会话已经发过哪份技能正文"。
+	// 技能正文是随用户消息发过去的，外部 agent 会存进会话历史——每轮命中就叠一份，
+	// 上下文线性膨胀（内置链路不存在这问题：那边技能拼在系统提示词里，不进历史）。
+	// 所以同一会话里同一技能只发一次正文，之后每轮只带一行续行提醒。
+	// 换会话（SessionID 变）时重新发：agent 侧上下文已重置，它需要再拿一次规范。
+	SkillSentSession string `json:"skillSentSession,omitempty"`
+	SkillSentName    string `json:"skillSentName,omitempty"`
 	// Handoff 是上一个会话留下的交接摘要：建立下一轮时作为前置文本发给
 	// agent，送达成功后清空（失败保留，重试还能带上）。
 	Handoff string `json:"handoff,omitempty"`
@@ -2408,6 +2415,9 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	// 放在锁外：写文件是 IO，不该占着 m.mu 让别的会话排队。
 	m.writeInflight(th, turnID, text, imageFileIDs(imgs))
 
+	// skillName 记这一轮实际带出去的技能名（空 = 没带）：送达成功后据此记账，
+	// 下次同一会话命中同一技能就只发续行提醒，不再重复正文。
+	var skillName string
 	// prompt 块：图片在前、文本在后（与主聊天"图片先注入"的惯例一致）。
 	blocks := make([]acp.ContentBlock, 0, len(imgs)+1)
 	for _, img := range imgs {
@@ -2438,9 +2448,26 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		// 把正文随问题带过去，它不必知道 Friday 有技能这回事。
 		// 内置 agent 不走这条——它的技能由 Brain 注入系统提示词（brain.go 的
 		// resolveSkill），这里再带一份就成了同一份正文出现两次。
+		//
+		// 同一会话里同一技能只发一次正文：正文随用户消息进 agent 的会话历史，
+		// 每轮叠一份会让上下文线性膨胀。之后每轮只带一行续行提醒
+		// （agent 仍知道按哪份规范做事）。换会话时重新发——agent 侧上下文已重置。
 		store, auto := m.skillStore()
-		if block := skillBlock(resolveSkill(text, store, auto)); block != "" {
-			blocks = append([]acp.ContentBlock{acp.TextBlock(block)}, blocks...)
+		if e := resolveSkill(text, store, auto); e != nil {
+			m.mu.Lock()
+			sentSession := th.SkillSentSession
+			sentName := th.SkillSentName
+			m.mu.Unlock()
+			var block string
+			if sentSession == th.SessionID && sentName == e.Name() {
+				block = skillRemindBlock(e)
+			} else {
+				block = skillBlock(e)
+			}
+			if block != "" {
+				blocks = append([]acp.ContentBlock{acp.TextBlock(block)}, blocks...)
+				skillName = e.Name()
+			}
 		}
 	}
 	briefSession := th.SessionID
@@ -2592,6 +2619,19 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 			current.BriefedDirs = briefFp
 			if serr := m.saveLocked(); serr != nil {
 				log.Printf("[智能体] 工作区说明记账失败: %v", serr)
+			}
+		}
+		m.mu.Unlock()
+	}
+	// 技能正文记账同样只在送达成功后做：失败的那轮没真正送到 agent，
+	// 下次还要再发一遍正文（漏发会让 agent 拿不到规范）。
+	if skillName != "" && promptErr == nil {
+		m.mu.Lock()
+		if current, ok := m.threads[id]; ok {
+			current.SkillSentSession = briefSession
+			current.SkillSentName = skillName
+			if serr := m.saveLocked(); serr != nil {
+				log.Printf("[智能体] 技能正文记账失败: %v", serr)
 			}
 		}
 		m.mu.Unlock()

@@ -485,6 +485,17 @@ Friday 另加 `enabled`/`auto`/`triggers`/`keywords`/`priority`。正文即技�
 点名的技能不存在时直接回答"没有叫「x」的可用技能"，不会降级去猜。
 命中自定义指令（`custom.commands`）时跳过自动匹配——用户显式声明的触发词优先。
 
+**工作区里的外部 agent（ACP）也能用技能**：外部 agent 收不到 Friday 的系统提示词，
+所以命中技能的那一轮，Friday 会把技能正文随问题一起发过去（标注 `【Friday 技能】`），
+agent 不必知道 Friday 有技能这回事，直接照着正文做。用法与内置对话一致——
+消息写 `/skill 技能名 正文` 即命中；自动匹配同样生效（`auto: true` + `skills.autoTrigger`）。
+内置 agent 不走这条：它的技能由 Brain 注入系统提示词，不重复发。
+
+上下文口径（与内置一致）：正文在 4000 字以内整段给；超过的只给概览，agent 需要细节时
+用 `read_skill({"name":"技能名"})` 取全文（外部 agent 经门面也能调这个工具）。
+同一会话里同一技能只发一次正文，之后每轮只带一行「继续按这份技能做事」的提醒——
+技能正文是随消息进 agent 的会话历史的，反复发会让上下文线性膨胀；换会话时重新发。
+
 `allowed-tools` 只能收窄、不能提权：技能里写 `exec_command`，`permissions.mode=confirm` 下依旧进审批队列，
 deny 黑名单任何模式都拦。管理后台「设置 → 技能」可增删改、启停与重新扫描，保存即时生效（不重启、不重建 agent）；
 `enabled` 开关只改写 frontmatter 那一个键，注释与正文保留。SKILL.md 解析失败时保留原文件，
