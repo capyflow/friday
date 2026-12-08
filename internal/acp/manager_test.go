@@ -4054,9 +4054,10 @@ func TestLateUsageUpdateMergedIntoProjection(t *testing.T) {
 }
 
 // agent 完全不报 usage_update（0.8.4 轮内行为）：窗口从模型元数据的
-// contextLimit 兜底写入，但**占用不推算**——它的标准 usage 是整轮内多次模型
-// 调用的累计（cacheRead 一轮 1.2M、下一轮 720k，远超窗口），拿来当「当前占用」
-// 除以窗口会得出 242% 这种荒谬值。宁可只显示窗口，也不猜。
+// contextLimit 兜底写入；占用用「缓存命中摊分」估算（它的标准 usage 是整轮
+// 多次模型调用的累计——cacheRead 一轮 1.2M、下一轮 720k，远超窗口——拿来当
+// 「当前占用」除以窗口会得出 242% 这种荒谬值）。估算值标 ContextEstimated，
+// 前端显示「≈」。defaultScript 发 1 个工具调用 + 收尾文本 → 步数 2。
 func TestContextLevelFallsBackToModelLimit(t *testing.T) {
 	f := &fakeAgent{
 		models: map[string]any{
@@ -4083,7 +4084,12 @@ func TestContextLevelFallsBackToModelLimit(t *testing.T) {
 	if got.ContextSize != 512000 {
 		t.Fatalf("窗口应回退到模型元数据 contextLimit=512000，实际 %d", got.ContextSize)
 	}
-	if got.ContextUsed != 0 {
-		t.Fatalf("标准 usage 是累计消耗语义，不应写进占用，实际 %d", got.ContextUsed)
+	// fakeAgent 固定 usage：inputTokens=10 / outputTokens=5，无 cachedRead。
+	// 步数 = 工具调用 1 + 收尾文本 1 = 2，估算 = 0/2 + 10 + 5 = 15。
+	if got.ContextUsed != 15 {
+		t.Fatalf("占用应按缓存命中摊分估算为 15，实际 %d", got.ContextUsed)
+	}
+	if !got.ContextEstimated {
+		t.Fatal("估算值必须标 ContextEstimated（前端据此显示「≈」）")
 	}
 }

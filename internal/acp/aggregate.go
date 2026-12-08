@@ -84,8 +84,12 @@ type turnSink struct {
 	metaUsages map[string]metaUsage
 
 	In, Out, Cached int64
-	rawUpdates      int
-	dropped         int64
+	// toolCalls 是本轮**首次出现**的工具调用数：agent 每做完一次模型调用才会发
+	// 一个工具调用（或收尾文本），所以 toolCalls+1 ≈ 本轮的模型调用步数——
+	// 上下文水位的估算分母（见 manager.go 轮末落盘处的摊分公式）。
+	toolCalls int
+	rawUpdates int
+	dropped    int64
 
 	// quiet 表示"这一轮还没收到任何 update"。看门狗在另一条 goroutine 上读它，
 	// 所以必须是 atomic（handle() 只在 pump goroutine 上写）。
@@ -102,6 +106,9 @@ func (s *turnSink) allText() string { return s.all.String() }
 func (s *turnSink) context() (used, size int, costAmount float64, costCurrency string) {
 	return s.used, s.size, s.costAmount, s.costCurrency
 }
+
+// toolCallCount 返回本轮首次出现的工具调用数（估算模型调用步数的分子来源）。
+func (s *turnSink) toolCallCount() int { return s.toolCalls }
 
 func newTurnSink(hooks TurnHooks, agent string) *turnSink {
 	s := &turnSink{hooks: hooks, startedAt: time.Now(), caps: usageCapsFor(agent),
@@ -130,6 +137,9 @@ func (s *turnSink) handle(n acp.SessionNotification) {
 		}
 	case u.ToolCall != nil:
 		id := string(u.ToolCall.ToolCallId)
+		if _, seen := s.toolTitles[id]; !seen {
+			s.toolCalls++ // 首次出现的工具调用 ≈ 一次模型调用轮（上下文估算用）
+		}
 		if u.ToolCall.Title != "" {
 			s.toolTitles[id] = u.ToolCall.Title
 		}

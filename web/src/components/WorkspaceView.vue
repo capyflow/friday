@@ -298,6 +298,7 @@ const ctxOpen = ref(false)
 const ctxWrap = ref(null)
 // 水位两种形态：agent 报了合理的 used（≤ size）→ 百分比；只知窗口（minimax
 // 0.8.4 的 usage_update 是累计消耗语义，后端已把不合理值丢弃）→ 只显示窗口大小。
+// ctx.est 为真时 used 是 Friday 的估算值（缓存命中摊分），标注「≈」。
 const ctxHasUsage = computed(() =>
   !!ctx.value && ctx.value.used > 0 && ctx.value.used <= ctx.value.size)
 const ctxPct = computed(() => (ctx.value ? Math.round(ctx.value.used / ctx.value.size * 100) : 0))
@@ -2039,8 +2040,8 @@ function previewImages(urls, at = 0) {
                 <div class="ctx-fill" :style="{ width: ctxBarPct + '%' }"></div>
               </div>
               <p class="ctx-line pop-anim">
-                <b>{{ ctxPct }}%</b>
-                <span class="meta">占用约 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens（agent 自报）</span>
+                <b>{{ ctx.est ? '≈' : '' }}{{ ctxPct }}%</b>
+                <span class="meta">占用约 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens{{ ctx.est ? '（估算：按缓存命中摊分）' : '（agent 自报）' }}</span>
               </p>
             </template>
             <template v-else>
