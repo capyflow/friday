@@ -525,6 +525,8 @@ func (s *Server) Handler() http.Handler {
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/queue", s.wrap(s.handleAcpQueue))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/queue/cancel", s.wrap(s.handleAcpQueueCancel))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/queue/pause", s.wrap(s.handleAcpQueuePause))
+		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/queue/move", s.wrap(s.handleAcpQueueMove))
+		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/queue/edit", s.wrap(s.handleAcpQueueEdit))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/options", s.wrap(s.handleAcpOptionsGet))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/options", s.wrap(s.handleAcpOptionsSet))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/files", s.wrap(s.handleAcpThreadFiles))

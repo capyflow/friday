@@ -1009,6 +1009,47 @@ func (s *Server) handleAcpQueueCancel(ctx *vhttp.Context) error {
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"ok": true})
 }
 
+// handleAcpQueueMove 把一条排队项挪到指定位次：POST /api/acp/threads/:id/queue/move，
+// body {"turnId":"...","position":1}（position 从 1 起，1 = 队首）。
+//
+// 挪的是服务端队列里的那一条：两端看到的是同一份新位次，不是各挪各的。
+func (s *Server) handleAcpQueueMove(ctx *vhttp.Context) error {
+	var req struct {
+		TurnID   string `json:"turnId"`
+		Position int    `json:"position"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest,
+			map[string]string{"error": `请求体须为 {"turnId": "...", "position": 1}`})
+	}
+	threadID := ctx.GinContext().Param("id")
+	if err := s.acp.MoveQueued(threadID, req.TurnID, req.Position); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"ok": true})
+}
+
+// handleAcpQueueEdit 改一条排队项的文字：POST /api/acp/threads/:id/queue/edit，
+// body {"turnId":"...","text":"改后的内容"}。
+//
+// 改的是服务端队列里的那一份（turnId、位次与图片不动）：只改前端的话，另一端
+// 看到的还是旧内容。
+func (s *Server) handleAcpQueueEdit(ctx *vhttp.Context) error {
+	var req struct {
+		TurnID string `json:"turnId"`
+		Text   string `json:"text"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest,
+			map[string]string{"error": `请求体须为 {"turnId": "...", "text": "..."}`})
+	}
+	threadID := ctx.GinContext().Param("id")
+	if err := s.acp.EditQueued(threadID, req.TurnID, req.Text); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"ok": true})
+}
+
 // handleAcpQueuePause 暂停/继续这条会话的队列：
 // POST /api/acp/threads/:id/queue/pause，body {"paused":true|false}。
 //

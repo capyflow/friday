@@ -173,6 +173,8 @@ function stateOf(id) {
       draft: '', pending: [], // 输入草稿与待发的图片也按会话分开
       queue: [],        // 服务端队列快照：{ turnId, text, position, images, imageIds }——两端同一份
       queuePaused: false, // 队列是否暂停（服务端状态，两端同步）
+      editingTurnId: '', // 正在行内编辑的那一条（空 = 没在编辑）
+      editDraft: '',    // 行内编辑的草稿文字
       typing: null,     // 「输入中」占位气泡：从提交一直挂到这一轮回第一个字
 
     }
@@ -1263,6 +1265,27 @@ function queueRemove(tid, turnId) {
   st.queue.forEach((q, k) => { q.position = k + 1 })
 }
 
+// applyQueueSnapshot 按服务端给的队列快照重画排队条。
+//
+// 快照是权威的那一份：位次、顺序、内容都以它为准。两端各算各的位次必然对不上
+// （挪了队首、改了文字之后尤其明显）。
+function applyQueueSnapshot(tid, snap) {
+  const st = states[tid]
+  if (!st || !snap) return
+  if (Array.isArray(snap.items)) {
+    st.queue = snap.items.map(it => ({
+      turnId: it.turnId, text: it.text || '',
+      position: it.position || 0, images: it.images || 0, imageIds: it.imageIds || [],
+    }))
+    // 正在编辑的那条要是没了（被另一端撤了，或已经开跑），编辑态得收掉。
+    if (st.editingTurnId && !st.queue.some(q => q.turnId === st.editingTurnId)) {
+      st.editingTurnId = ''
+      st.editDraft = ''
+    }
+  }
+  if (typeof snap.paused === 'boolean') st.queuePaused = snap.paused
+}
+
 // loadQueue 拉这条会话的服务端队列快照（排队项与暂停状态）。两端拿到的是同一份
 // ——队列在服务端，不在某一端的内存里。
 async function loadQueue(id) {
@@ -1270,11 +1293,7 @@ async function loadQueue(id) {
   if (!st) return
   try {
     const r = await api('GET', `/api/acp/threads/${id}/queue`)
-    st.queue = (r.items || []).map(it => ({
-      turnId: it.turnId, text: it.text || '',
-      position: it.position || 0, images: it.images || 0, imageIds: it.imageIds || [],
-    }))
-    st.queuePaused = !!r.paused
+    applyQueueSnapshot(id, r)
   } catch (e) { /* 拉不到就按空队列显示：排队只是提示，不该挡住对话 */ }
 }
 
@@ -1307,10 +1326,61 @@ async function editQueueItem(id, i) {
     await api('POST', `/api/acp/threads/${id}/queue/cancel`, { turnId: item.turnId })
   } catch (e) { toast('这条已经开跑了，取不回：' + e.message, true); return }
   st.queue.splice(i, 1)
+  if (st.editingTurnId === item.turnId) { st.editingTurnId = ''; st.editDraft = '' }
   input.value = input.value.trim() ? input.value + '\n' + item.text : item.text
   for (const iid of item.imageIds || []) {
     st.pending.push({ id: iid, url: '/api/upload/' + iid })
   }
+}
+
+// moveQueueItem 「提到队首」：挪位次是**服务端**能力——POST 过去，服务端重排后
+// 广播一份队列快照，两端按同一份重画（不各算各的位次）。
+async function moveQueueItem(id, turnId) {
+  try {
+    await api('POST', `/api/acp/threads/${id}/queue/move`, { turnId, position: 1 })
+  } catch (e) { toast('挪不动：' + e.message, true) }
+}
+
+// 行内编辑的输入框：同一时刻只编辑一条，一个引用就够。
+let editInputEl = null
+function setEditInput(el) { editInputEl = el }
+
+// startEditQueueItem 开始行内编辑：把这条的文字摊成输入框。
+// 改的是服务端队列里的那一份——只改前端的话，另一端看到的还是旧内容。
+function startEditQueueItem(id, turnId) {
+  const st = queueState(id)
+  if (!st) return
+  const item = st.queue.find(q => q.turnId === turnId)
+  if (!item) return
+  st.editingTurnId = turnId
+  st.editDraft = item.text
+  nextTick(() => {
+    if (editInputEl && editInputEl.focus) {
+      editInputEl.focus()
+      editInputEl.select()
+    }
+  })
+}
+
+// saveEditQueueItem 存下行内编辑：写回服务端队列（turnId、位次与图片不动）。
+async function saveEditQueueItem(id, turnId) {
+  const st = queueState(id)
+  if (!st) return
+  const text = st.editDraft.trim()
+  if (!text) { toast('内容不能为空：撤掉这条重发吧', true); return }
+  try {
+    await api('POST', `/api/acp/threads/${id}/queue/edit`, { turnId, text })
+    st.editingTurnId = ''
+    st.editDraft = ''
+  } catch (e) { toast('改不了：' + e.message, true) }
+}
+
+// cancelEditQueueItem 放弃行内编辑：草稿丢掉，队列那条一个字都不动。
+function cancelEditQueueItem(id) {
+  const st = queueState(id)
+  if (!st) return
+  st.editingTurnId = ''
+  st.editDraft = ''
 }
 
 // toggleQueuePause 暂停/继续队列：服务端状态，两端同步。
@@ -1455,7 +1525,7 @@ function onThreadEvent(tid, ev) {
   if (ev && ev.type === 'turn.queued') queueUpsert(tid, ev)
   else if (ev && ev.type === 'turn.canceled') queueRemove(tid, ev.turnId)
   else if (ev && ev.type === 'turn.start') queueRemove(tid, ev.turnId)
-  else if (ev && ev.type === 'turn.queue') st.queuePaused = !!ev.paused
+  else if (ev && ev.type === 'turn.queue') applyQueueSnapshot(tid, ev)
   // 有内容落地就撤掉占位气泡；turn.start 只是「agent 接活了」，这之后才是
   // 等首字的空窗，占位还得留着。
   if (ev && ['delta', 'thinking', 'step', 'plan', 'paused', 'turn.end', 'turn.error', 'turn.canceled'].includes(ev.type)) {
@@ -1504,6 +1574,11 @@ async function startTurn(owner, text, shots) {
   const st = stateOf(owner)
   const shown = () => currentId.value === owner
 
+  // 提交前先记住本端此刻的状态：这次提交可能被服务端排队（202），而**上一轮
+  // 可能还在跑**——排队的那条不能把「正在回答」与停止键一起收掉。
+  const wasStreaming = st.phase === 'streaming'
+  const prevTurnId = st.turnId
+  const prevTyping = st.typing
   if (shown()) input.value = ''
   const attachments = shots.map(s => s.id)
   // 气泡直接渲染原图：用服务端 URL（/api/upload/:id），刷新后历史重载也能显示
@@ -1541,18 +1616,30 @@ async function startTurn(owner, text, shots) {
     // 提交成功：这一轮的内容从事件流来（会话 key = acp:<threadID>）。
     const r = (data && data.body) || {}
     submitted = true
-    st.turnId = r.turnId || ''
     // 气泡带上 turnId：事件流按它归属（排队中的那条靠它挂上「排队中」标记）。
     userMsg.turnId = r.turnId || ''
     if (r.status === 'queued') {
       // 会话正忙着：这一轮排进了**服务端**队列（两端同一份位次）。不用重发——
       // 服务端会按顺序自己把它跑掉；本端把气泡标成「排队中 · 第 N 位」。
-      st.phase = 'idle'
-      st.turnId = ''
+      //
+      // 只有「本来就没有一轮在跑」才把界面收回空闲：本端自己那一轮还在跑的话，
+      // 界面得继续显示「正在回答」与停止键（停的仍是在跑的那一轮，不是排队的
+      // 这条），主键也继续是「加入队列」——不然第二条就排不进去了。
+      if (wasStreaming) {
+        st.phase = 'streaming'
+        st.turnId = prevTurnId
+      } else {
+        st.phase = 'idle'
+        st.turnId = ''
+      }
       dropTyping(st)
+      // 上一轮还在跑的话，它的「输入中」占位还归它管（别把它落在这儿）。
+      if (prevTyping && st.messages.indexOf(prevTyping) >= 0) st.typing = prevTyping
       userMsg.queued = true
       userMsg.position = r.position || 1
       toast('这一轮正在跑，你的问题已排到队列第 ' + (r.position || 1) + ' 位')
+    } else {
+      st.turnId = r.turnId || ''
     }
   } catch (e) {
     if (e.name !== 'AbortError') toast('发送失败：' + e.message, true)
@@ -2023,10 +2110,26 @@ function previewImages(urls, at = 0) {
                 <ul class="qlist">
                   <li v-for="(q, i) in cur.queue" :key="q.turnId" class="qrow">
                     <span class="qidx" aria-hidden="true">{{ i + 1 }}</span>
-                    <span class="qtext" :title="q.text">{{ q.text || '（只发图片）' }}</span>
-                    <span v-if="q.images" class="qimg">图 {{ q.images }}</span>
-                    <button class="ib-btn sm" :aria-label="'取回这条编辑'" @click="editQueueItem(currentId, i)">取回</button>
-                    <button class="ib-btn sm" :aria-label="'撤掉这条'" @click="cancelQueueItem(currentId, q.turnId)">×</button>
+                    <!-- 行内编辑：把这条摊成输入框，改完存回服务端（两端同一份内容） -->
+                    <template v-if="cur.editingTurnId === q.turnId">
+                      <input :ref="setEditInput" v-model="cur.editDraft" class="qedit"
+                             aria-label="改这条排队的内容"
+                             @keydown.enter.prevent="saveEditQueueItem(currentId, q.turnId)"
+                             @keydown.esc.prevent="cancelEditQueueItem(currentId)">
+                      <button class="ib-btn sm" aria-label="保存这条的修改" @click="saveEditQueueItem(currentId, q.turnId)">存</button>
+                      <button class="ib-btn sm" aria-label="放弃这条的修改" @click="cancelEditQueueItem(currentId)">弃</button>
+                    </template>
+                    <template v-else>
+                      <span class="qtext" :title="q.text">{{ q.text || '（只发图片）' }}</span>
+                      <span v-if="q.images" class="qimg">图 {{ q.images }}</span>
+                      <button class="ib-btn sm" :aria-label="'把这条提到队首'" :disabled="i === 0"
+                              title="提到队首" @click="moveQueueItem(currentId, q.turnId)">↑</button>
+                      <button class="ib-btn sm" :aria-label="'编辑这条'" title="就地改这条的内容"
+                              @click="startEditQueueItem(currentId, q.turnId)">编辑</button>
+                      <button class="ib-btn sm" :aria-label="'取回这条'" title="撤掉这条，把内容放回输入框"
+                              @click="editQueueItem(currentId, i)">取回</button>
+                      <button class="ib-btn sm" :aria-label="'撤掉这条'" @click="cancelQueueItem(currentId, q.turnId)">×</button>
+                    </template>
                   </li>
                 </ul>
               </div>

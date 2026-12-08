@@ -179,6 +179,55 @@ func acpCall(t *testing.T, handler http.Handler, token, method, path string, bod
 	return rec.Code, envelope.Body
 }
 
+// TestAcpQueueEndpoints 覆盖队列的三个端点：快照（GET）、提到队首（挪位次）、
+// 行内编辑（改内容）。这一层只验路由与形状，语义在 internal/acp 的用例里。
+func TestAcpQueueEndpoints(t *testing.T) {
+	s, _, token, _, _ := manageTestServer(t)
+	cfg := config.AcpConfig{Enabled: true,
+		Agents: []config.AcpAgentConfig{{Name: "fake", Command: "fake-bin"}}}
+	m := acp.NewManager(func() config.AcpConfig { return cfg }, nil, filepath.Join(t.TempDir(), "threads.json"))
+	s.acp = m
+	t.Cleanup(m.Close)
+	handler := s.Handler()
+
+	dir := t.TempDir()
+	_, body := acpCall(t, handler, token, "POST", "/api/acp/workspaces",
+		map[string]any{"name": "q", "dirs": []string{dir}})
+	ws, _ := body["workspace"].(map[string]any)
+	wsID, _ := ws["id"].(string)
+	_, body = acpCall(t, handler, token, "POST", "/api/acp/threads",
+		map[string]any{"workspaceId": wsID, "agent": "fake"})
+	th, _ := body["thread"].(map[string]any)
+	thID, _ := th["id"].(string)
+	if thID == "" {
+		t.Fatalf("建会话失败: %v", body)
+	}
+
+	// 快照：没有排队项时是空队列 + 未暂停
+	code, body := acpCall(t, handler, token, "GET", "/api/acp/threads/"+thID+"/queue", nil)
+	if code != http.StatusOK {
+		t.Fatalf("拉队列快照应 200，实际 %d: %v", code, body)
+	}
+	items, _ := body["items"].([]any)
+	if code != http.StatusOK || len(items) != 0 || body["paused"] != false {
+		t.Fatalf("空队列快照应为 items=[] paused=false: %v", body)
+	}
+
+	// 提到队首：没有排队项时如实报错，不假装挪成功
+	code, body = acpCall(t, handler, token, "POST", "/api/acp/threads/"+thID+"/queue/move",
+		map[string]any{"turnId": "t-none", "position": 1})
+	if code != http.StatusBadRequest {
+		t.Fatalf("没有排队项时挪位次应 400，实际 %d: %v", code, body)
+	}
+
+	// 行内编辑：同上
+	code, body = acpCall(t, handler, token, "POST", "/api/acp/threads/"+thID+"/queue/edit",
+		map[string]any{"turnId": "t-none", "text": "改好了"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("没有排队项时改内容应 400，实际 %d: %v", code, body)
+	}
+}
+
 func firstString(v any) string {
 	list, ok := v.([]any)
 	if !ok || len(list) == 0 {

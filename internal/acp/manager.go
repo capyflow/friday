@@ -2372,6 +2372,9 @@ func (m *Manager) enqueueTurn(ctx context.Context, id string, t *queuedTurn) (st
 	m.publish(acpSession(id), eventbus.TypeTurnQueued, t.id, t.origin, map[string]any{
 		"position": position, "text": t.text, "images": len(t.imgs),
 	})
+	// 再补一份队列快照：另一端的本地视图可能已经漏了别的项（它自己排过、
+	// 又撤过），快照是权威的那一份。
+	m.broadcastQueue(id)
 	return statusQueued, position, nil
 }
 
@@ -2412,6 +2415,8 @@ func (m *Manager) dispatchTurn(id string) {
 		}
 		q.pop()
 		m.mu.Unlock()
+		// 这条已经离开队列（要开跑了）：广播快照，两端把它从排队条里去掉。
+		m.broadcastQueue(id)
 
 		// 跑这一轮。先拿会话锁：Send（阻塞式那条路）可能正占着。
 		mu := m.threadLock(id)
@@ -2497,7 +2502,67 @@ func (m *Manager) CancelQueued(id, turnID string) error {
 	m.publish(acpSession(id), eventbus.TypeTurnCanceled, t.id, t.origin, map[string]any{
 		"reason": "已撤掉",
 	})
+	// 位次顺延了：广播快照，两端按同一份重画（光撤掉那一项，两端算出来的
+	// 位次可能不一样）。
+	m.broadcastQueue(id)
 	return nil
+}
+
+// MoveQueued 把一条排队项挪到指定位次（position 从 1 起，1 = 队首）。
+//
+// 位次是服务端的：挪完广播一份队列快照，两端按同一份重画——不各算各的，
+// 否则"提到队首"在另一端看着像没生效。
+func (m *Manager) MoveQueued(id, turnID string, position int) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return errors.New("缺少 turnId：挪哪一条得说清楚")
+	}
+	m.mu.Lock()
+	q := m.queues[id]
+	m.mu.Unlock()
+	if q == nil {
+		return errors.New("这条会话没有排队中的问题")
+	}
+	if q.moveTo(turnID, position) == nil {
+		return errors.New("这条已经开跑了，挪不动了")
+	}
+	m.broadcastQueue(id)
+	return nil
+}
+
+// EditQueued 改一条排队项的文字（turnId、位次与图片都不动）。
+//
+// 改的是服务端队列里的那一份：只改前端的话，另一端看到的还是旧内容。
+func (m *Manager) EditQueued(id, turnID, text string) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return errors.New("缺少 turnId：改哪一条得说清楚")
+	}
+	m.mu.Lock()
+	q := m.queues[id]
+	m.mu.Unlock()
+	if q == nil {
+		return errors.New("这条会话没有排队中的问题")
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("内容不能为空：把这条撤掉重发吧")
+	}
+	if !q.editText(turnID, text) {
+		return errors.New("这条已经开跑了，改不了了")
+	}
+	m.broadcastQueue(id)
+	return nil
+}
+
+// broadcastQueue 广播这条会话的队列快照（items + paused）。
+//
+// 队列的结构性变化（入队、撤掉、改文字、挪位次、暂停、开跑）一律走这里：
+// 两端拿到的是同一份快照，位次与内容不会各算各的。
+func (m *Manager) broadcastQueue(id string) {
+	snap := m.QueueSnapshot(id)
+	m.publish(acpSession(id), eventbus.TypeTurnQueue, "", eventbus.Origin{}, map[string]any{
+		"items": snap.Items, "paused": snap.Paused,
+	})
 }
 
 // SetQueuePaused 暂停/继续这条会话的队列（暂停时执行器停在队首前）。
@@ -2510,9 +2575,7 @@ func (m *Manager) SetQueuePaused(id string, paused bool) error {
 	}
 	q.setPaused(paused)
 	m.mu.Unlock()
-	m.publish(acpSession(id), eventbus.TypeTurnQueue, "", eventbus.Origin{}, map[string]any{
-		"paused": paused,
-	})
+	m.broadcastQueue(id)
 	if !paused {
 		// 继续：队列里有东西且没人跑的话，把执行器叫起来。
 		m.kickQueue(id)

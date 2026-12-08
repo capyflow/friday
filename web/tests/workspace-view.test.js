@@ -154,14 +154,40 @@ async function server(method, url, body) {
     const q = queueOf(queueCancel[1])
     q.items = q.items.filter(x => x.turnId !== body.turnId)
     pushTurn(queueCancel[1], body.turnId, { type: 'turn.canceled', reason: '已撤掉' })
+    broadcastQueue(queueCancel[1])
     return json({ ok: true })
   }
   const queuePause = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue\/pause$/)
   if (method === 'POST' && queuePause) {
     const q = queueOf(queuePause[1])
     q.paused = !!body.paused
-    pushTurn(queuePause[1], '', { type: 'turn.queue', paused: q.paused })
+    broadcastQueue(queuePause[1])
     return json({ ok: true, paused: q.paused })
+  }
+  // 提到队首：服务端重排（位次是服务端的，两端按同一份快照重画）
+  const queueMove = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue\/move$/)
+  if (method === 'POST' && queueMove) {
+    const tid = queueMove[1]
+    const q = queueOf(tid)
+    const idx = q.items.findIndex(x => x.turnId === body.turnId)
+    if (idx < 0) throw new Error('这条已经开跑了，挪不动了')
+    const [item] = q.items.splice(idx, 1)
+    const pos = Math.max(1, Math.min(Number(body.position) || 1, q.items.length + 1))
+    q.items.splice(pos - 1, 0, item)
+    q.items.forEach((it, k) => { it.position = k + 1 })
+    broadcastQueue(tid)
+    return json({ ok: true })
+  }
+  // 行内编辑：改的是服务端队列里的那一份（turnId、位次与图片不动）
+  const queueEdit = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue\/edit$/)
+  if (method === 'POST' && queueEdit) {
+    const tid = queueEdit[1]
+    const q = queueOf(tid)
+    const item = q.items.find(x => x.turnId === body.turnId)
+    if (!item) throw new Error('这条已经开跑了，改不了了')
+    item.text = body.text || ''
+    broadcastQueue(tid)
+    return json({ ok: true })
   }
   if (method === 'GET' && url.startsWith('/api/acp/dirs')) {
     const path = decodeURIComponent(url.split('?path=')[1] || '')
@@ -432,6 +458,13 @@ let running = {}  // tid -> 正在跑的那一轮 turnId
 function queueOf(tid) {
   if (!queues[tid]) queues[tid] = { items: [], paused: false }
   return queues[tid]
+}
+
+// broadcastQueue 模拟服务端广播队列快照（items + paused）：队列的结构性变化
+// （入队、撤掉、改文字、挪位次、暂停）都走它，两端按同一份重画。
+function broadcastQueue(tid) {
+  const q = queueOf(tid)
+  pushTurn(tid, '', { type: 'turn.queue', items: q.items, paused: q.paused })
 }
 
 // nextQueued 模拟服务端：本轮了结后把队首放出去（队列暂停中就不放）。
@@ -1340,10 +1373,76 @@ describe('一轮进行中切换会话', () => {
     await wrapper.get('[aria-label="智能体输入"]').setValue('改一改再发')
     await wrapper.get('[aria-label="加入队列"]').trigger('click')
     await flushPromises(); await flushPromises()
-    await wrapper.findAll('.qrow')[0].get('[aria-label="取回这条编辑"]').trigger('click')
+    await wrapper.findAll('.qrow')[0].get('[aria-label="取回这条"]').trigger('click')
     await flushPromises(); await flushPromises()
     expect(wrapper.get('[aria-label="智能体输入"]').element.value).toBe('改一改再发')
     expect(wrapper.findAll('.qrow')).toHaveLength(0)
+  })
+
+  it('提到队首：服务端重排，位次跟着变', async () => {
+    await show()
+    await startTurn('正在跑的', 'th1')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('排第一的')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    // 排完第一条，界面还得是「正在回答」：主键继续是「加入队列」，停止键还在
+    // （排队的提交不能把在跑的那一轮的状态一起收掉）
+    expect(wrapper.find('[aria-label="加入队列"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="停止本轮"]').exists()).toBe(true)
+    await wrapper.get('[aria-label="智能体输入"]').setValue('要提到队首的')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    const rows = wrapper.findAll('.qrow')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].get('.qtext').text()).toBe('排第一的')
+    // 队首那条不用再提：按钮是禁用的
+    expect(rows[0].get('[aria-label="把这条提到队首"]').element.disabled).toBe(true)
+    expect(rows[1].get('[aria-label="把这条提到队首"]').element.disabled).toBe(false)
+
+    // 把第 2 条提到队首：挪位次走服务端
+    await rows[1].get('[aria-label="把这条提到队首"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/move',
+      expect.objectContaining({ position: 1 }))
+    const after = wrapper.findAll('.qrow')
+    expect(after[0].get('.qtext').text()).toBe('要提到队首的')
+    expect(after[1].get('.qtext').text()).toBe('排第一的')
+  })
+
+  it('行内编辑：就地改内容，改完存回服务端', async () => {
+    await show()
+    await startTurn('正在跑的', 'th1')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('写错了')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+
+    // 点「编辑」：这一行摊成输入框
+    await wrapper.findAll('.qrow')[0].get('[aria-label="编辑这条"]').trigger('click')
+    await flushPromises()
+    const edit = wrapper.get('.qedit')
+    expect(edit.element.value).toBe('写错了')
+    await edit.setValue('改好了')
+    await wrapper.get('[aria-label="保存这条的修改"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    // 改的是服务端队列里的那一份：两端看到的是同一份内容
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/edit',
+      expect.objectContaining({ text: '改好了' }))
+    expect(wrapper.get('.qtext').text()).toBe('改好了')
+  })
+
+  it('行内编辑可以放弃：队列那条一个字都不动', async () => {
+    await show()
+    await startTurn('正在跑的', 'th1')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('原文')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    await wrapper.findAll('.qrow')[0].get('[aria-label="编辑这条"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('.qedit').setValue('改了又不要')
+    await wrapper.get('[aria-label="放弃这条的修改"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.qtext').text()).toBe('原文')
+    expect(api).not.toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/edit', expect.anything())
   })
 
   it('清空队列；队列属于各自会话，切走再回来还在', async () => {

@@ -1711,6 +1711,11 @@ html[data-theme="dark"] .qbar-head .ib-btn.sm[aria-pressed="true"] { color: #FBB
 .qidx { flex: none; width: 15px; text-align: right; font-size: 11px; color: var(--faint-fg); }
 .qtext { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qimg { flex: none; font-size: 11px; color: var(--muted-fg); }
+/* 行内编辑：排队条上就地改内容（存回服务端，两端同一份） */
+.qedit { flex: 1; min-width: 0; height: auto; padding: 2px 6px; font-size: 12px;
+        font-family: inherit; color: var(--fg); background: var(--card);
+        border: 1px solid var(--border-strong); border-radius: 7px; outline: none; }
+.qedit:focus { border-color: var(--accent); }
 /* 排队中的主键：还是"发出去"的形状，但用描边提示这条会先排队 */
 .send-btn.queue-btn { color: var(--muted-fg); }
 .send-btn.queue-btn:hover { color: var(--fg); }

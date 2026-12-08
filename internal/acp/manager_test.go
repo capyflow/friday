@@ -3614,6 +3614,31 @@ func (c *eventCollector) withTurn(turnID string) []eventbus.Event {
 	return out
 }
 
+// queueItems 返回最近一条 turn.queue 事件里的队列快照（items）。
+//
+// 队列的结构性变化（入队、撤掉、改文字、挪位次、暂停）都广播这样一份快照：
+// 两端按它重画，位次与服务端一致，不各算各的。
+func (c *eventCollector) queueItems() []queuedTurnView {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []queuedTurnView
+	for _, ev := range c.events {
+		if ev.Type != eventbus.TypeTurnQueue {
+			continue
+		}
+		payload, ok := ev.Data.(map[string]any)
+		if !ok {
+			continue
+		}
+		items, ok := payload["items"].([]queuedTurnView)
+		if !ok {
+			continue
+		}
+		out = items
+	}
+	return out
+}
+
 // sawEnd 某一轮是否已经收到收尾事件（turn.end 或 turn.error）。
 //
 // 用来等后台轮次真正走完：提交式之后轮次在后台跑，测试先结束的话，
@@ -3880,6 +3905,137 @@ func TestQueuePauseHoldsTurnUntilResume(t *testing.T) {
 	waitFor(t, 10*time.Second, "继续后自动开跑并收尾", func() bool {
 		return col.sawEnd(second.TurnID)
 	})
+}
+
+// TestMoveQueuedToFront 「提到队首」是服务端能力：挪完服务端队列里的位次跟着变，
+// 并广播一份队列快照——另一端拿到的是同一份位次，不是各算各的。
+func TestMoveQueuedToFront(t *testing.T) {
+	f := &fakeAgent{}
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	f.promptScript = func(*fakeConn, string) string {
+		<-release
+		return "end_turn"
+	}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	bus := eventbus.New(0, 0)
+	m.SetBus(bus)
+	sub, _, _ := bus.Subscribe("acp:"+th.ID, 0)
+	defer sub.Close()
+	col := &eventCollector{}
+	go col.run(sub)
+
+	if _, err := m.SubmitTurn(context.Background(), th.ID, "先跑这个", nil, eventbus.Origin{}); err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitFor(t, 3*time.Second, "第一轮开跑", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		lv := m.live[th.ID]
+		return lv != nil && lv.turnID != ""
+	})
+	second, err := m.SubmitTurn(context.Background(), th.ID, "排第二的", nil, eventbus.Origin{})
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	third, err := m.SubmitTurn(context.Background(), th.ID, "要提到队首的", nil, eventbus.Origin{})
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	if got := m.QueueSnapshot(th.ID); len(got.Items) != 2 ||
+		got.Items[0].TurnID != second.TurnID || got.Items[1].TurnID != third.TurnID {
+		t.Fatalf("入队顺序应保持提交顺序: %+v", got.Items)
+	}
+
+	// 提到队首。
+	if err := m.MoveQueued(th.ID, third.TurnID, 1); err != nil {
+		t.Fatalf("提到队首失败: %v", err)
+	}
+	got := m.QueueSnapshot(th.ID)
+	if len(got.Items) != 2 {
+		t.Fatalf("挪位次不该改变队列长度: %+v", got.Items)
+	}
+	if got.Items[0].TurnID != third.TurnID || got.Items[0].Position != 1 {
+		t.Fatalf("提到队首后它应排第 1 位: %+v", got.Items)
+	}
+	if got.Items[1].TurnID != second.TurnID || got.Items[1].Position != 2 {
+		t.Fatalf("原来第 1 位应顺延到第 2 位: %+v", got.Items)
+	}
+	// 广播了队列快照：另一端按它重画，位次与服务端一致。
+	waitFor(t, 3*time.Second, "广播队列快照", func() bool {
+		items := col.queueItems()
+		return len(items) == 2 && items[0].TurnID == third.TurnID && items[0].Position == 1
+	})
+	// 挪一条不在队列里的（已经开跑了）要如实报错，不能假装挪成功。
+	if err := m.MoveQueued(th.ID, "t-not-here", 1); err == nil {
+		t.Fatal("挪不存在的条目应报错")
+	}
+	releaseFn()
+}
+
+// TestEditQueuedText 行内编辑也是服务端能力：改的是服务端队列里的那一份，
+// turnId、位次与图片都不动——另一端看到的是改后的内容。
+func TestEditQueuedText(t *testing.T) {
+	f := &fakeAgent{}
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	f.promptScript = func(*fakeConn, string) string {
+		<-release
+		return "end_turn"
+	}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	bus := eventbus.New(0, 0)
+	m.SetBus(bus)
+	sub, _, _ := bus.Subscribe("acp:"+th.ID, 0)
+	defer sub.Close()
+	col := &eventCollector{}
+	go col.run(sub)
+
+	if _, err := m.SubmitTurn(context.Background(), th.ID, "先跑这个", nil, eventbus.Origin{}); err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitFor(t, 3*time.Second, "第一轮开跑", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		lv := m.live[th.ID]
+		return lv != nil && lv.turnID != ""
+	})
+	queued, err := m.SubmitTurn(context.Background(), th.ID, "写错了", nil, eventbus.Origin{})
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	if err := m.EditQueued(th.ID, queued.TurnID, "改好了"); err != nil {
+		t.Fatalf("行内编辑失败: %v", err)
+	}
+	got := m.QueueSnapshot(th.ID)
+	if len(got.Items) != 1 {
+		t.Fatalf("编辑不该改变队列长度: %+v", got.Items)
+	}
+	if got.Items[0].Text != "改好了" {
+		t.Fatalf("服务端队列里的内容应已改成「改好了」: %+v", got.Items[0])
+	}
+	if got.Items[0].TurnID != queued.TurnID || got.Items[0].Position != 1 {
+		t.Fatalf("编辑不该改 turnId 与位次: %+v", got.Items[0])
+	}
+	// 广播的快照带着改后的内容：另一端按它重画。
+	waitFor(t, 3*time.Second, "广播编辑后的队列快照", func() bool {
+		items := col.queueItems()
+		return len(items) == 1 && items[0].Text == "改好了"
+	})
+	// 空内容与不存在的条目都如实报错。
+	if err := m.EditQueued(th.ID, queued.TurnID, "   "); err == nil {
+		t.Fatal("空内容应报错")
+	}
+	if err := m.EditQueued(th.ID, "t-not-here", "随便"); err == nil {
+		t.Fatal("改不在队列里的条目应报错")
+	}
+	releaseFn()
 }
 
 // TestFanOutDeliversTrailingTextToEverySink 同一轮可以有多个接收器（扇出）：

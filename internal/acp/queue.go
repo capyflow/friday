@@ -111,6 +111,56 @@ func (q *turnQueue) remove(id string) *queuedTurn {
 	return nil
 }
 
+// moveTo 把 id 那项挪到第 pos 位（1 起，1 = 队首），其余项的位次顺延。
+//
+// 找不到（已经开跑了）返回 nil：调用方要如实告诉用户"挪不动了"，不能假装
+// 挪成功——前端会按服务端给的位次重画队列。
+func (q *turnQueue) moveTo(id string, pos int) *queuedTurn {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := -1
+	for i, t := range q.items {
+		if t.id == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	t := q.items[idx]
+	// 先摘出来再插：目标位次按"摘掉它之后"的序列算（pos=1 即队首）。
+	rest := make([]*queuedTurn, 0, len(q.items)-1)
+	rest = append(rest, q.items[:idx]...)
+	rest = append(rest, q.items[idx+1:]...)
+	if pos < 1 {
+		pos = 1
+	}
+	if pos > len(rest)+1 {
+		pos = len(rest) + 1
+	}
+	q.items = append(q.items[:0], rest[:pos-1]...)
+	q.items = append(q.items, t)
+	q.items = append(q.items, rest[pos-1:]...)
+	return t
+}
+
+// editText 改排队项的文字：turnId、位次与图片都不动，只换内容。
+//
+// 为什么文本存在服务端：队列在服务端，编辑就也得在服务端改——只改前端那份
+// 的话，另一端看到的还是旧内容，两端就对不上了。
+func (q *turnQueue) editText(id, text string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, t := range q.items {
+		if t.id == id {
+			t.text = text
+			return true
+		}
+	}
+	return false
+}
+
 // snapshot 返回排队项快照（位次从 1 起，与入队时的位次一致）。
 func (q *turnQueue) snapshot() []queuedTurnView {
 	q.mu.Lock()
