@@ -536,6 +536,7 @@ func (s *Server) Handler() http.Handler {
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/git/status", s.wrap(s.handleAcpThreadGitStatus))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/git/log", s.wrap(s.handleAcpThreadGitLog))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/git/branches", s.wrap(s.handleAcpThreadGitBranches))
+		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/git/worktrees", s.wrap(s.handleAcpThreadGitWorktrees))
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/threads/:id/git/ops", s.wrap(s.handleAcpThreadGitOps))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/git/ops", s.wrap(s.handleAcpThreadGitOpStart))
 		root.AddRouter([]string{http.MethodPost}, "/api/acp/threads/:id/git/ops/:op/stop", s.wrap(s.handleAcpThreadGitOpStop))

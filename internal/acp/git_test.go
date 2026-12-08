@@ -488,6 +488,78 @@ func TestGitBranchesMarksRemoteBranches(t *testing.T) {
 	}
 }
 
+// TestGitBranchesMarksMergedBranches 盯住「已合并」这个标注：前端靠它告诉
+// 用户哪些分支可以安全删掉。
+func TestGitBranchesMarksMergedBranches(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	base := gitBranchOf(t, repo)
+	gitTest(t, repo, "branch", "merged-branch") // 与 HEAD 同点：已合并
+	// 造一个没合并的分支：切过去提交一次再切回来。
+	gitTest(t, repo, "checkout", "-q", "-b", "unmerged-branch")
+	mustWriteFile(t, repo, "c.txt", "only here\n")
+	gitTest(t, repo, "add", "c.txt")
+	gitTest(t, repo, "commit", "-qm", "only in unmerged")
+	gitTest(t, repo, "checkout", "-q", base)
+
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	branches, err := m.GitBranches(th.ID)
+	if err != nil {
+		t.Fatalf("读分支失败: %v", err)
+	}
+	merged := map[string]bool{}
+	for _, b := range branches {
+		merged[b.Name] = b.Merged
+	}
+	if !merged["merged-branch"] {
+		t.Fatalf("与 HEAD 同点的分支应标为已合并: %+v", branches)
+	}
+	if merged["unmerged-branch"] {
+		t.Fatalf("有独立提交的分支不该标为已合并: %+v", branches)
+	}
+}
+
+// TestGitWorktreesListsPrimaryWorktree 盯住 worktree 列表：第一条是主工作区，
+// 后面跟着额外加出来的那几份。
+func TestGitWorktreesListsPrimaryWorktree(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	list, err := m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("只有一个检出时该有一条: %+v", list)
+	}
+	if !list[0].Primary {
+		t.Fatalf("第一条应是主工作区: %+v", list[0])
+	}
+	if list[0].Branch != gitBranchOf(t, repo) {
+		t.Fatalf("分支不符: %+v", list[0])
+	}
+
+	// 再加一份：第二条要带自己的分支，且不是主工作区。
+	gitTest(t, repo, "worktree", "add", "-b", "wt-branch", filepath.Join(t.TempDir(), "side"))
+	list, err = m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("应有两份检出: %+v", list)
+	}
+	if list[1].Primary {
+		t.Fatalf("第二条不该是主工作区: %+v", list[1])
+	}
+	if list[1].Branch != "wt-branch" {
+		t.Fatalf("分支不符: %+v", list[1])
+	}
+}
+
 func TestGitQueriesOnNonRepoDirectory(t *testing.T) {
 	requireGitCLI(t)
 	m := newTestManager(t, nil, nil, nil)

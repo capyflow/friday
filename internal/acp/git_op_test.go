@@ -514,6 +514,219 @@ func TestStopGitOpOnFinishedOrUnknownOp(t *testing.T) {
 	}
 }
 
+// ---------- 分支关闭（删除分支） ----------
+
+func TestStartGitOpDeleteBranchRemovesMergedBranch(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	gitTest(t, repo, "branch", "old-branch")
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	op, err := m.StartGitOp(th.ID, GitOpRequest{Op: "deleteBranch", Arg: "old-branch"})
+	if err != nil {
+		t.Fatalf("提交写操作失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, op.ID, GitOpOK)
+	if got := strings.TrimSpace(gitTest(t, repo, "branch", "--list", "old-branch")); got != "" {
+		t.Fatalf("分支没删掉: %q", got)
+	}
+}
+
+// TestStartGitOpDeleteBranchRefusesUnmergedBranch 盯住安全删除这条边界：
+// 未合并的分支用普通删除要被 git 拒绝（提交还在，别悄悄弄丢）。
+func TestStartGitOpDeleteBranchRefusesUnmergedBranch(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	base := gitBranchOf(t, repo)
+	gitTest(t, repo, "checkout", "-q", "-b", "unmerged-branch")
+	mustWriteFile(t, repo, "c.txt", "only here\n")
+	gitTest(t, repo, "add", "c.txt")
+	gitTest(t, repo, "commit", "-qm", "only in unmerged")
+	gitTest(t, repo, "checkout", "-q", base)
+
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	op, err := m.StartGitOp(th.ID, GitOpRequest{Op: "deleteBranch", Arg: "unmerged-branch"})
+	if err != nil {
+		t.Fatalf("提交写操作失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, op.ID, GitOpFailed)
+	if got := strings.TrimSpace(gitTest(t, repo, "branch", "--list", "unmerged-branch")); got == "" {
+		t.Fatalf("未合并的分支不该被删掉")
+	}
+}
+
+func TestStartGitOpForceDeleteBranchRemovesUnmergedBranch(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	base := gitBranchOf(t, repo)
+	gitTest(t, repo, "checkout", "-q", "-b", "unmerged-branch")
+	mustWriteFile(t, repo, "c.txt", "only here\n")
+	gitTest(t, repo, "add", "c.txt")
+	gitTest(t, repo, "commit", "-qm", "only in unmerged")
+	gitTest(t, repo, "checkout", "-q", base)
+
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	op, err := m.StartGitOp(th.ID, GitOpRequest{Op: "forceDeleteBranch", Arg: "unmerged-branch"})
+	if err != nil {
+		t.Fatalf("提交写操作失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, op.ID, GitOpOK)
+	if got := strings.TrimSpace(gitTest(t, repo, "branch", "--list", "unmerged-branch")); got != "" {
+		t.Fatalf("强制删除后分支还在: %q", got)
+	}
+}
+
+// TestStartGitOpDeleteBranchRejectsUnknownBranch 不存在的分支要当场拒掉，
+// 不必等审批完才发现分支是假的。
+func TestStartGitOpDeleteBranchRejectsUnknownBranch(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	if _, err := m.StartGitOp(th.ID, GitOpRequest{Op: "deleteBranch", Arg: "no-such-branch"}); err == nil {
+		t.Fatalf("删不存在的分支应当当场被拒")
+	}
+	if got := m.GitOps(th.ID); len(got) != 0 {
+		t.Fatalf("被本地拦下的操作不该留下记录: %+v", got)
+	}
+}
+
+// ---------- worktree ----------
+
+func TestStartGitOpAddWorktreeCreatesCheckout(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	op, err := m.StartGitOp(th.ID, GitOpRequest{
+		Op:     "addWorktree",
+		Params: map[string]string{"name": "side", "branch": "topic/x"},
+	})
+	if err != nil {
+		t.Fatalf("提交写操作失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, op.ID, GitOpOK)
+
+	list, err := m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("应有两份检出: %+v", list)
+	}
+	var side *GitWorktree
+	for i := range list {
+		if list[i].Branch == "topic/x" {
+			side = &list[i]
+		}
+	}
+	if side == nil {
+		t.Fatalf("新 worktree 不在列表里: %+v", list)
+	}
+	if side.Primary {
+		t.Fatalf("新 worktree 不该是主工作区: %+v", side)
+	}
+	if fi, err := os.Stat(side.Path); err != nil || !fi.IsDir() {
+		t.Fatalf("worktree 目录没建出来: path=%s err=%v", side.Path, err)
+	}
+}
+
+// TestStartGitOpAddWorktreeRejectsBadName 目录名不许带路径分隔符或 ..
+func TestStartGitOpAddWorktreeRejectsBadName(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	for _, name := range []string{"", "..", "../escape", "a/b", "with space", "-x"} {
+		if _, err := m.StartGitOp(th.ID, GitOpRequest{
+			Op:     "addWorktree",
+			Params: map[string]string{"name": name},
+		}); err == nil {
+			t.Fatalf("目录名 %q 应被拒绝", name)
+		}
+	}
+	if got := m.GitOps(th.ID); len(got) != 0 {
+		t.Fatalf("参数非法时不该留下记录: %+v", got)
+	}
+}
+
+func TestStartGitOpRemoveWorktreeRemovesCheckout(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	add, err := m.StartGitOp(th.ID, GitOpRequest{
+		Op:     "addWorktree",
+		Params: map[string]string{"name": "side", "branch": "topic/x"},
+	})
+	if err != nil {
+		t.Fatalf("新增 worktree 失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, add.ID, GitOpOK)
+
+	list, err := m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	var target string
+	for _, w := range list {
+		if !w.Primary {
+			target = w.Path
+		}
+	}
+	if target == "" {
+		t.Fatalf("没找到要移除的 worktree: %+v", list)
+	}
+
+	rm, err := m.StartGitOp(th.ID, GitOpRequest{Op: "removeWorktree", Arg: target})
+	if err != nil {
+		t.Fatalf("提交移除失败: %v", err)
+	}
+	waitGitOp(t, m, th.ID, rm.ID, GitOpOK)
+
+	list, err = m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	if len(list) != 1 || !list[0].Primary {
+		t.Fatalf("移除后应只剩主工作区: %+v", list)
+	}
+}
+
+// TestStartGitOpRemoveWorktreeRejectsForeignPath 移除只认本仓库登记在册的
+// 那几份：命令因此不会被挪去删别处的目录。
+func TestStartGitOpRemoveWorktreeRejectsForeignPath(t *testing.T) {
+	requireGitCLI(t)
+	repo := gitFixtureRepo(t)
+	m := newTestManager(t, nil, nil, nil)
+	th := gitThreadIn(t, m, repo)
+
+	outside := filepath.Join(t.TempDir(), "not-a-worktree")
+	if _, err := m.StartGitOp(th.ID, GitOpRequest{Op: "removeWorktree", Arg: outside}); err == nil {
+		t.Fatalf("移除别的目录应当被拒")
+	}
+	// 主工作区也不能移除。
+	list, err := m.GitWorktrees(th.ID)
+	if err != nil {
+		t.Fatalf("读 worktree 失败: %v", err)
+	}
+	if _, err := m.StartGitOp(th.ID, GitOpRequest{Op: "removeWorktree", Arg: list[0].Path}); err == nil {
+		t.Fatalf("移除主工作区应当被拒")
+	}
+	if got := m.GitOps(th.ID); len(got) != 0 {
+		t.Fatalf("被本地拦下的操作不该留下记录: %+v", got)
+	}
+}
+
 // ---------- 操作记录 ----------
 
 func TestGitOpsListsNewestFirst(t *testing.T) {

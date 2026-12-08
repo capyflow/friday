@@ -7,9 +7,11 @@
 //
 // 三条硬边界：
 //   - 命令只在会话自己的工作目录里跑，且用 exec.Command 直接传 argv，不走
-//     shell，所以不存在命令注入；参数另有一层白名单校验（见 gitOpArgs）。
-//   - 不做 force push、不做 reset --hard、不删分支、不改远端配置：这些既
-//     不可逆，又容易把别人的工作弄丢，不在面板能力范围内。
+//     shell，所以不存在命令注入；参数另有一层白名单校验（见 gitOpBuilders）。
+//   - 不做 force push、不做 reset --hard、不改远端配置：这些既不可逆，又
+//     容易把别人的工作弄丢，不在面板能力范围内。分支删除只做本地删除
+//     （git branch -d，未合并的分支 git 自己会拒绝），worktree 也只删
+//     本仓库登记在册的那几份。
 //   - 非 git 目录要明说「这里不是 git 仓库」，不把命令报错伪装成空列表。
 package acp
 
@@ -17,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -87,20 +90,37 @@ type GitBranch struct {
 	Upstream string    `json:"upstream,omitempty"`
 	Last     string    `json:"last,omitempty"`
 	Date     time.Time `json:"date,omitempty"`
+	// Merged 表示这个本地分支已经并入 HEAD（删它不会丢提交）。
+	Merged bool `json:"merged,omitempty"`
+}
+
+// GitWorktree 是一份 worktree：同一个仓库的多份检出，各自在自己的目录里。
+type GitWorktree struct {
+	Path     string `json:"path"`
+	Head     string `json:"head,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+	Detached bool   `json:"detached"`
+	Locked   bool   `json:"locked"`
+	Prunable bool   `json:"prunable"`
+	Bare     bool   `json:"bare"`
+	// Primary 标记主工作区（就是这个会话所在的那份检出）。
+	Primary bool `json:"primary"`
 }
 
 // GitOp 是一次 Git 写操作的记录。
 type GitOp struct {
-	ID         string    `json:"id"`
-	Op         string    `json:"op"`
-	Arg        string    `json:"arg,omitempty"`
-	Cwd        string    `json:"cwd"`
-	State      string    `json:"state"`
-	Message    string    `json:"message,omitempty"`
-	Output     string    `json:"output,omitempty"`
-	StartedAt  time.Time `json:"startedAt"`
-	ApprovedAt time.Time `json:"approvedAt,omitempty"`
-	FinishedAt time.Time `json:"finishedAt,omitempty"`
+	ID         string            `json:"id"`
+	Op         string            `json:"op"`
+	Arg        string            `json:"arg,omitempty"`
+	Params     map[string]string `json:"params,omitempty"`
+	Cwd        string            `json:"cwd"`
+	State      string            `json:"state"`
+	Message    string            `json:"message,omitempty"`
+	Output     string            `json:"output,omitempty"`
+	StartedAt  time.Time         `json:"startedAt"`
+	ApprovedAt time.Time         `json:"approvedAt,omitempty"`
+	FinishedAt time.Time         `json:"finishedAt,omitempty"`
 
 	// cancelled 标记「等审批时用户点了停止」：此时执行 goroutine 不能再把
 	// 状态改回 denied，否则记录会在同一秒里从「已停止」翻成「审批未通过」。
@@ -111,6 +131,9 @@ type GitOp struct {
 type GitOpRequest struct {
 	Op  string `json:"op"`
 	Arg string `json:"arg,omitempty"`
+	// Params 是复合参数：新增 worktree 要目录名与分支名两个值，
+	// 单个 arg 装不下，就走这张表。
+	Params map[string]string `json:"params,omitempty"`
 }
 
 // gitOpRegistry 保护写操作记录与取消句柄：独立于 m.mu，别让长命令跑完时
@@ -126,14 +149,26 @@ type gitOpHandle struct {
 	pend   *approval.Pending
 }
 
+// gitOpInput 是写操作的输入：cwd 是会话主目录，arg 是主参数，params 是
+// 复合参数（新增 worktree 要目录名与分支名两个值，单个 arg 装不下）。
+type gitOpInput struct {
+	Cwd    string
+	Arg    string
+	Params map[string]string
+}
+
 // GitOp 支持的写操作白名单：键是前端传的 op，值是拼 argv 的函数。
 // 参数全部走 argv（不经 shell），这里只做「像不像合法名字」的第二道校验。
-var gitOpBuilders = map[string]func(arg string) ([]string, error){
-	"checkout":     gitArgCheckout,
-	"createBranch": gitArgCreateBranch,
-	"stage":        gitArgStage,
-	"unstage":      gitArgUnstage,
-	"commit":       gitArgCommit,
+var gitOpBuilders = map[string]func(in gitOpInput) ([]string, error){
+	"checkout":          gitArgCheckout,
+	"createBranch":      gitArgCreateBranch,
+	"stage":             gitArgStage,
+	"unstage":           gitArgUnstage,
+	"commit":            gitArgCommit,
+	"deleteBranch":      gitArgDeleteBranch,
+	"forceDeleteBranch": gitArgForceDeleteBranch,
+	"addWorktree":       gitArgAddWorktree,
+	"removeWorktree":    gitArgRemoveWorktree,
 }
 
 func (m *Manager) gitReg() *gitOpRegistry { return &m.gitOps }
@@ -169,6 +204,15 @@ func (m *Manager) GitBranches(threadID string) ([]GitBranch, error) {
 		return nil, err
 	}
 	return gitBranchesAt(cwd)
+}
+
+// GitWorktrees 列出这个仓库的所有 worktree（同一仓库的多份检出）。
+func (m *Manager) GitWorktrees(threadID string) ([]GitWorktree, error) {
+	cwd, err := m.checkCwd(threadID)
+	if err != nil {
+		return nil, err
+	}
+	return gitWorktreesAt(cwd)
 }
 
 // GitOps 返回这条会话的写操作记录（新的在前）。
@@ -211,26 +255,37 @@ func (m *Manager) StartGitOp(threadID string, req GitOpRequest) (*GitOp, error) 
 	if !ok {
 		return nil, fmt.Errorf("不支持的 Git 操作 %q", op)
 	}
-	args, err := build(strings.TrimSpace(req.Arg))
+	params := req.Params
+	if len(params) == 0 {
+		params = nil
+	}
+	args, err := build(gitOpInput{Cwd: cwd, Arg: strings.TrimSpace(req.Arg), Params: params})
 	if err != nil {
 		return nil, err
 	}
 	if _, err := gitOutput(cwd, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return nil, errors.New("这个目录不是 git 仓库")
 	}
-	// 切分支只认真分支/ref：参数若是文件路径，git switch 会把它当成 ref 去查，
+	// 切分支/删分支只认真分支/ref：参数若是文件路径，git 会把它当成 ref 去查，
 	// 查不到就报错——这里先查一次，给出更清楚的话，也挡住路径形态的误用。
-	if op == "checkout" {
-		if _, err := gitOutput(cwd, "rev-parse", "--verify", "--quiet", req.Arg+"^{commit}"); err != nil {
-			return nil, fmt.Errorf("没有这个分支或提交：%s", req.Arg)
+	if op == "checkout" || op == "deleteBranch" || op == "forceDeleteBranch" {
+		ref := strings.TrimSpace(req.Arg)
+		if _, err := gitOutput(cwd, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+			return nil, fmt.Errorf("没有这个分支或提交：%s", ref)
 		}
 	}
 
+	// 新增 worktree 这类复合操作的主参数在 params 里，取一个能认出来的名字做记录。
+	arg := strings.TrimSpace(req.Arg)
+	if arg == "" && params != nil {
+		arg = strings.TrimSpace(params["name"])
+	}
 	reg := m.gitReg()
 	run := &GitOp{
 		ID:        fmt.Sprintf("g%d", time.Now().UnixNano()),
 		Op:        op,
-		Arg:       strings.TrimSpace(req.Arg),
+		Arg:       arg,
+		Params:    params,
 		Cwd:       cwd,
 		State:     GitOpAwaiting,
 		StartedAt: time.Now(),
@@ -545,6 +600,93 @@ func gitBranchesAt(cwd string) ([]GitBranch, error) {
 		}
 		out = append(out, b)
 	}
+	// 已并入 HEAD 的本地分支标出来：前端据此告诉用户「这个可以安全删」。
+	merged := gitMergedBranches(cwd)
+	for i := range out {
+		if !out[i].Remote {
+			out[i].Merged = merged[out[i].Name]
+		}
+	}
+	return out, nil
+}
+
+// gitMergedBranches 列出已并入 HEAD 的本地分支名。
+func gitMergedBranches(cwd string) map[string]bool {
+	out := map[string]bool{}
+	raw, err := gitOutput(cwd, "for-each-ref", "--merged", "HEAD", "--format=%(refname:short)", "refs/heads/")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(strings.TrimRight(raw, "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			out[line] = true
+		}
+	}
+	return out
+}
+
+// gitRepoRoot 问 git 仓库根目录（会话目录可能在仓库的子目录里）。
+func gitRepoRoot(cwd string) (string, error) {
+	out, err := gitOutput(cwd, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// gitWorktreesAt 列出仓库的所有 worktree。--porcelain 的输出稳定可解析：
+// 一段一段，每段第一行是「worktree <路径>」，其余是 HEAD/branch/detached
+// 这些属性行。第一条是主工作区。
+func gitWorktreesAt(cwd string) ([]GitWorktree, error) {
+	out := []GitWorktree{}
+	if !gitRepoAt(cwd) {
+		return out, nil
+	}
+	raw, err := gitOutput(cwd, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for _, line := range strings.Split(strings.TrimRight(raw, "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		key, val, _ := strings.Cut(line, " ")
+		switch key {
+		case "worktree":
+			out = append(out, GitWorktree{Path: val})
+			idx = len(out) - 1
+		case "HEAD":
+			if idx >= 0 {
+				out[idx].Head = val
+			}
+		case "branch":
+			if idx >= 0 {
+				out[idx].Ref = val
+				out[idx].Branch = strings.TrimPrefix(val, "refs/heads/")
+			}
+		case "detached":
+			if idx >= 0 {
+				out[idx].Detached = true
+			}
+		case "bare":
+			if idx >= 0 {
+				out[idx].Bare = true
+			}
+		case "locked":
+			if idx >= 0 {
+				out[idx].Locked = true
+			}
+		case "prunable":
+			if idx >= 0 {
+				out[idx].Prunable = true
+			}
+		}
+	}
+	if len(out) > 0 {
+		out[0].Primary = true
+	}
 	return out, nil
 }
 
@@ -561,6 +703,14 @@ func gitOpLabel(op string) string {
 		return "取消暂存"
 	case "commit":
 		return "提交"
+	case "deleteBranch":
+		return "删除分支"
+	case "forceDeleteBranch":
+		return "强制删除分支"
+	case "addWorktree":
+		return "新增 worktree"
+	case "removeWorktree":
+		return "移除 worktree"
 	default:
 		return op
 	}
@@ -578,7 +728,11 @@ var gitRefRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 // gitPathRe 是文件路径允许的形态：相对路径，不许绝对路径、不许 .. 逃逸。
 var gitPathRe = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._/-]*$`)
 
-func gitArgCheckout(arg string) ([]string, error) {
+// gitWorktreeNameRe 是 worktree 目录名允许的形态：单个目录名，不许带路径分隔符。
+var gitWorktreeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func gitArgCheckout(in gitOpInput) ([]string, error) {
+	arg := in.Arg
 	if arg == "" {
 		return nil, errors.New("缺少分支名")
 	}
@@ -590,7 +744,8 @@ func gitArgCheckout(arg string) ([]string, error) {
 	return []string{"switch", arg}, nil
 }
 
-func gitArgCreateBranch(arg string) ([]string, error) {
+func gitArgCreateBranch(in gitOpInput) ([]string, error) {
+	arg := in.Arg
 	if arg == "" {
 		return nil, errors.New("缺少新分支名")
 	}
@@ -600,7 +755,8 @@ func gitArgCreateBranch(arg string) ([]string, error) {
 	return []string{"checkout", "-b", arg}, nil
 }
 
-func gitArgStage(arg string) ([]string, error) {
+func gitArgStage(in gitOpInput) ([]string, error) {
+	arg := in.Arg
 	if arg == "" {
 		return nil, errors.New("缺少文件路径")
 	}
@@ -610,7 +766,8 @@ func gitArgStage(arg string) ([]string, error) {
 	return []string{"add", "--", arg}, nil
 }
 
-func gitArgUnstage(arg string) ([]string, error) {
+func gitArgUnstage(in gitOpInput) ([]string, error) {
+	arg := in.Arg
 	if arg == "" {
 		return nil, errors.New("缺少文件路径")
 	}
@@ -620,7 +777,8 @@ func gitArgUnstage(arg string) ([]string, error) {
 	return []string{"restore", "--staged", "--", arg}, nil
 }
 
-func gitArgCommit(arg string) ([]string, error) {
+func gitArgCommit(in gitOpInput) ([]string, error) {
+	arg := in.Arg
 	if arg == "" {
 		return nil, errors.New("提交信息不能为空")
 	}
@@ -631,6 +789,95 @@ func gitArgCommit(arg string) ([]string, error) {
 		return nil, errors.New("提交信息含空字节")
 	}
 	return []string{"commit", "-m", arg}, nil
+}
+
+// gitArgDeleteBranch 删除分支：git branch -d 只删已合并的分支，
+// 没合并的 git 自己会拒绝（要删得用强制删除那个 op）。
+func gitArgDeleteBranch(in gitOpInput) ([]string, error) {
+	name, err := gitBranchArg(in.Arg)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"branch", "-d", name}, nil
+}
+
+// gitArgForceDeleteBranch 强制删除分支：未合并的提交会一起没了，
+// 所以前端要用二次确认 + 审批卡把命令摆给用户看。
+func gitArgForceDeleteBranch(in gitOpInput) ([]string, error) {
+	name, err := gitBranchArg(in.Arg)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"branch", "-D", name}, nil
+}
+
+// gitArgAddWorktree 新增一份 worktree：参数是目录名（params.name）与
+// 分支名（params.branch，可空——空就用目录名开一个新分支）。
+// 落点固定在仓库旁边的 <仓库名>-worktrees/<目录名>：位置可预期，
+// 也不会写到任意路径上去。
+func gitArgAddWorktree(in gitOpInput) ([]string, error) {
+	name := strings.TrimSpace(in.Params["name"])
+	if !gitWorktreeNameRe.MatchString(name) {
+		return nil, fmt.Errorf("worktree 目录名 %q 不合法（只允许字母数字与 . _ -）", name)
+	}
+	if strings.HasSuffix(name, ".lock") {
+		return nil, fmt.Errorf("目录名 %q 不能以 .lock 结尾（git 用它做锁文件）", name)
+	}
+	root, err := gitRepoRoot(in.Cwd)
+	if err != nil {
+		return nil, fmt.Errorf("读仓库根目录失败：%w", err)
+	}
+	path := filepath.Join(filepath.Dir(root), filepath.Base(root)+"-worktrees", name)
+	if _, err := os.Stat(path); err == nil {
+		return nil, fmt.Errorf("目录已存在：%s", path)
+	}
+	branch := strings.TrimSpace(in.Params["branch"])
+	if branch == "" {
+		branch = name
+	}
+	if !gitRefRe.MatchString(branch) || strings.Contains(branch, "..") {
+		return nil, fmt.Errorf("分支名 %q 不合法", branch)
+	}
+	// 分支已经存在就检出那份代码，不存在就为这个 worktree 新开一个分支。
+	if _, err := gitOutput(in.Cwd, "rev-parse", "--verify", "--quiet", branch+"^{commit}"); err == nil {
+		return []string{"worktree", "add", path, branch}, nil
+	}
+	return []string{"worktree", "add", "-b", branch, path}, nil
+}
+
+// gitArgRemoveWorktree 移除一份 worktree：arg 是它的绝对路径。
+// 只允许移除本仓库登记在册的那几份，命令因此不会被挪去删别处的目录。
+func gitArgRemoveWorktree(in gitOpInput) ([]string, error) {
+	path := strings.TrimSpace(in.Arg)
+	if path == "" {
+		return nil, errors.New("缺少 worktree 路径")
+	}
+	list, err := gitWorktreesAt(in.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range list {
+		if w.Path != path {
+			continue
+		}
+		if w.Primary {
+			return nil, errors.New("主工作区不能移除")
+		}
+		return []string{"worktree", "remove", path}, nil
+	}
+	return nil, fmt.Errorf("这不是本仓库的 worktree：%s", path)
+}
+
+// gitBranchArg 校验分支名：得是像分支名的形态，且不许带 .. 与前导 -。
+func gitBranchArg(arg string) (string, error) {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "", errors.New("缺少分支名")
+	}
+	if !gitRefRe.MatchString(arg) || strings.Contains(arg, "..") {
+		return "", fmt.Errorf("分支名 %q 不合法", arg)
+	}
+	return arg, nil
 }
 
 // ---------- 小工具 ----------

@@ -1,0 +1,89 @@
+/* Git 面板各子页共用的排版。抽成一份是因为五个子页要的东西高度重合，
+   各写一遍反而容易走样。 */
+
+/* 区块：一块内容一个卡片。 */
+.wg-sec { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+          border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); }
+.wg-sec-title { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--fg); }
+
+/* 状态行：读取中、空态、报错。 */
+.wgp-status { font-size: 12.5px; color: var(--muted-fg); }
+.wgp-status.is-error { color: var(--danger); }
+
+/* 小标签：当前分支、已合并、远端、主工作区…… */
+.wgp-tag { font-size: 11.5px; color: var(--muted-fg); padding: 1px 7px; border-radius: 999px;
+           border: 1px solid var(--border); white-space: nowrap; }
+.wgp-tag.is-current { color: var(--accent-fg); background: var(--accent-subtle); border-color: transparent; }
+.wgp-tag.is-ok { color: var(--ok); background: var(--ok-subtle); border-color: transparent; }
+.wgp-tag.is-warn { color: var(--warn); background: var(--warn-subtle); border-color: transparent; }
+.wgp-tag.is-danger { color: var(--danger); background: var(--danger-subtle); border-color: transparent; }
+
+/* 一行里左中右三块：名字占满中间，按钮贴右。 */
+.wgp-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.wgp-row input { flex: 1; min-width: 0; }
+.wgp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            font-size: 12.5px; color: var(--fg); }
+.wgp-name.is-muted { color: var(--muted-fg); }
+
+/* 表单行：输入框 + 按钮。 */
+.wgp-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.wgp-form input { flex: 1; min-width: 0; }
+.wgp-form.wgp-form-col { flex-direction: column; align-items: stretch; }
+.wgp-form textarea { width: 100%; box-sizing: border-box; resize: vertical;
+                     font: inherit; font-size: 12.5px; line-height: 1.5; }
+
+/* worktree 行：路径是主信息（要能照着 cd 过去），允许折行；标签另起一行。 */
+.wg-wt { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+.wg-wt-head { display: flex; align-items: flex-start; gap: 8px; }
+.wg-wt-path { flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg); overflow-wrap: anywhere; }
+.wg-wt-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* 提示：解释边界与下一步，不替代操作本身。 */
+.wgp-hint { margin: 0; font-size: 11.5px; color: var(--faint-fg); }
+
+/* 改动文件行：状态徽标 + 路径 + 操作。 */
+.wg-file { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.wg-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+           font-size: 12.5px; color: var(--fg); }
+.wg-badge { flex: 0 0 auto; font-size: 11px; padding: 1px 7px; border-radius: 999px;
+            background: var(--bg-subtle); color: var(--muted-fg); }
+.wg-badge.is-added { color: var(--ok); background: var(--ok-subtle); }
+.wg-badge.is-deleted { color: var(--danger); background: var(--danger-subtle); }
+.wg-badge.is-conflict { color: var(--danger); background: var(--danger-subtle); }
+.wg-badge.is-untracked { color: var(--warn); background: var(--warn-subtle); }
+
+/* 分支行。 */
+.wg-branch-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 12.5px; }
+.wg-branch-row.on .wg-branch-name { color: var(--accent-fg); font-weight: 600; }
+.wg-branch-row.is-remote .wg-branch-name { color: var(--muted-fg); }
+.wg-branch-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                  color: var(--fg); }
+
+/* 历史：可展开的提交。 */
+.wg-commit { border-top: 1px solid var(--border); padding-top: 6px; }
+.wg-commit:first-of-type { border-top: 0; padding-top: 0; }
+.wg-commit-head { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+                   border: 0; background: transparent; padding: 2px 0; cursor: pointer; text-align: left;
+                   font: inherit; color: inherit; }
+.wg-commit-sub { font-size: 12.5px; color: var(--fg); overflow-wrap: anywhere; }
+.wg-commit-meta { font-size: 11.5px; color: var(--faint-fg); }
+
+/* 操作记录。 */
+.wg-op { border-top: 1px solid var(--border); padding-top: 6px; }
+.wg-op:first-of-type { border-top: 0; padding-top: 0; }
+.wg-op-head { display: flex; align-items: center; gap: 8px; }
+.wg-op-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+              font-size: 12.5px; color: var(--fg); }
+.wg-op-msg { margin-top: 4px; font-size: 12px; color: var(--muted-fg); overflow-wrap: anywhere; }
+.wg-state { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--bg-subtle);
+            color: var(--muted-fg); }
+.wg-state.st-ok { color: var(--ok); background: var(--ok-subtle); }
+.wg-state.st-failed, .wg-state.st-error { color: var(--danger); background: var(--danger-subtle); }
+.wg-state.st-denied { color: var(--warn); background: var(--warn-subtle); }
+.wg-state.st-running { color: var(--accent-fg); background: var(--accent-subtle); }
+
+/* 命令输出按原样看：等宽 + 保留换行，别让长行把面板撑破。 */
+.wgp-out { margin: 6px 0 0; padding: 8px 10px; border-radius: var(--radius-xs); background: var(--bg-subtle);
+           color: var(--fg); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+           font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px;
+           overflow: auto; }
