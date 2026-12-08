@@ -369,6 +369,7 @@ func main() {
 		fsFlag       = flag.Bool("fs", false, "声明并实现 fs/read|fs/write 能力")
 		termFlag     = flag.Bool("terminal", false, "声明 terminal 能力（仍回错误）")
 		outFlag      = flag.String("out", "acp-probe.jsonl", "原始报文落盘路径")
+		lingerFlag   = flag.Duration("linger", 0, ">0 时 prompt 收尾后保持连接这么久再杀进程（收异步通知）")
 		approveBlk   = flag.Duration("approve-block", 0, ">0 时 friday_approval_gate 挂住这么久，模拟人工审批等待")
 		approveMode  = flag.String("approve-mode", "sync", "审批形状：sync（挂住工具调用）| async（立即回 pending + 轮询）")
 		followUp     = flag.String("followup", "", "第二轮 prompt（模拟审批通过后 Friday 主动唤醒作业）")
@@ -559,6 +560,16 @@ func main() {
 	tr.mu.Lock()
 	tr.w.Flush()
 	tr.mu.Unlock()
+	// -linger：prompt 收尾后再保持连接 N 秒（不杀进程）。0.8.4 的 usage_update
+	// 由 session.finish 事件异步补发，立即 Kill 会把它吞掉——留宽限窗才能看到
+	// agent 真正发了什么。
+	if *lingerFlag > 0 {
+		fmt.Fprintf(os.Stderr, ">> 保持连接 %s 收尾（等 session.finish 之后的迟到通知）\n", *lingerFlag)
+		time.Sleep(*lingerFlag)
+		tr.mu.Lock()
+		tr.w.Flush()
+		tr.mu.Unlock()
+	}
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	sf.Close()
