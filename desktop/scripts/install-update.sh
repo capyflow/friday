@@ -69,16 +69,32 @@ MOVED=1
 say "复制新版本"
 ditto "$MNT/Friday.app" "$BUNDLE"
 
-GOT=$("$BUNDLE/Contents/MacOS/friday" --version 2>/dev/null || true)
-if [ "$GOT" != "$NEW" ]; then
-  say "版本不符：期望 ${NEW}，实际 ${GOT:-<空>}"
-  false
+# 复制完成后立刻去隔离属性：新副本从挂载卷继承了 provenance/quarantine，
+# 带着它们做版本校验或首次启动都可能被 Gatekeeper 拦（无 TTY 的执行直接
+# 被杀、输出为空——v0.7.11 真机上「版本不符：实际 <空>」就是这么来的）。
+xattr -dr com.apple.quarantine "$BUNDLE" 2>/dev/null || true
+
+# 版本校验读 Info.plist，不执行新二进制：plutil 只读文件，不会触发 Gatekeeper
+# 评估；执行新二进制做 --version 在校验链路里是最脆弱的一步（被拦时 stderr 被
+# 吞掉、退出码无输出，日志里只剩「实际 <空>」，排查无从下手）。
+# Info.plist 的 CFBundleShortVersionString 由 build-release.sh --version 注入，
+# 与内核 --version 同口径；缺失时才回退执行二进制（并保留错误输出进日志）。
+GOT=$(/usr/bin/plutil -extract CFBundleShortVersionString raw \
+  "$BUNDLE/Contents/Info.plist" 2>/dev/null || true)
+GOT="v${GOT#v}"
+if [ -z "${GOT#v}" ] || [ "$GOT" != "$NEW" ]; then
+  say "Info.plist 版本不符或缺失：期望 ${NEW}，实际 ${GOT:-<空>}，回退执行内核 --version 复核"
+  RUN_ERR=$("$BUNDLE/Contents/MacOS/friday" --version 2>&1 || true)
+  say "内核 --version 输出：${RUN_ERR:-<空>}"
+  if [ "$RUN_ERR" != "$NEW" ]; then
+    say "版本不符：期望 ${NEW}，实际 ${RUN_ERR:-<空>}"
+    false
+  fi
 fi
 codesign --verify --deep --strict "$BUNDLE" || { say "新包签名校验失败"; false; }
 
 hdiutil detach "$MNT" >/dev/null 2>&1 || true
 MNT=""
-xattr -dr com.apple.quarantine "$BUNDLE" 2>/dev/null || true
 trap - ERR INT TERM
 say "更新完成，重新打开"
 open "$BUNDLE" 2>/dev/null || true
