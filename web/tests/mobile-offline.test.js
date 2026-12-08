@@ -78,6 +78,32 @@ describe('离线卡片的服务器地址', () => {
     w.unmount()
   })
 
+  it('探测失败后后台自己重连：服务器恢复就自己回到主界面', async () => {
+    // 更新装完会自动重启小五，重启那一刻电脑端常常还没就绪——前端得自己再试。
+    let probes = 0
+    apiMock.mockImplementation(async (_m, url) => {
+      if (String(url).startsWith('/api/setup/status')) return { accountRequired: false }
+      if (String(url).startsWith('/api/session')) {
+        probes++
+        if (probes < 3) throw new Error('Failed to fetch')
+        return { authenticated: true, username: 'me' }
+      }
+      throw new Error('unexpected ' + url)
+    })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const w = mount(MobileApp, { attachTo: document.body })
+    await vi.advanceTimersByTimeAsync(0)
+    // 连不上：离线卡片照旧给出来，同时说明正在自动重连
+    expect(w.find('.m-offline').exists()).toBe(true)
+    expect(w.text()).toContain('正在自动重连')
+    // 退避 2s、4s 两档之后，服务器恢复 → 不用人管，自己回到主界面
+    await vi.advanceTimersByTimeAsync(2000)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(w.find('.m-offline').exists()).toBe(false)
+    w.unmount()
+    vi.useRealTimers()
+  })
+
   it('地址没改点重试连接：不跳转，原样重新探测', async () => {
     const w = mount(MobileApp, { attachTo: document.body })
     await flushPromises()

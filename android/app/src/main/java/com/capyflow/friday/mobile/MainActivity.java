@@ -54,8 +54,14 @@ import java.security.cert.X509Certificate;
  */
 public class MainActivity extends AppCompatActivity {
 
-    private static final String PREFS = "friday_mobile";
+    /** SharedPreferences 名：UpdateRestartReceiver 也要读更新标记（见该类）。 */
+    public static final String PREFS = "friday_mobile";
     private static final String KEY_ADDR = "server_addr";
+    /**
+     * 更新后自动重启的标记：拉起系统安装器前写 true，装完（PACKAGE_ADDED）由
+     * UpdateRestartReceiver 读走并把小五拉起来。
+     */
+    public static final String KEY_RESTART_AFTER_UPDATE = "restart_after_update";
     private static final String KEY_FP_PREFIX = "pinned_fp_";
     /**
      * 地址簿：SharedPreferences 里存一段 JSON 数组（每项 origin/label/last），
@@ -91,6 +97,18 @@ public class MainActivity extends AppCompatActivity {
     private boolean scanForWeb = false;
     /** TLS 探测指纹缓存（host → sha256）：一次连接内避免反复握手。 */
     private final java.util.Map<String, String> fpCache = new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * 首屏连不上时的自动重连次数上限（退避 1s/2s/4s/8s/16s）。
+     *
+     * 为什么要有它：应用内更新装完会自动重启，重启那一刻服务器可能还没就绪
+     * （电脑端也在重启、或网络刚连上）。这时直接甩离线页要用户手动点重试——
+     * 自己退避重连几遍，多半就通了，通了就是「重启完自动连上」，不用人管。
+     */
+    private static final int AUTO_RETRY_MAX = 5;
+    /** 已自动重连的次数（连上后清零）。 */
+    private int autoRetry = 0;
+    /** 加载代次：换地址/重连时自增，作废上一次挂起的重试。 */
+    private int loadGen = 0;
 
     /** 图片选择器（网页 <input type="file"> 发起，见 chromeClient）。 */
     private final androidx.activity.result.ActivityResultLauncher<Intent> filePicker =
@@ -604,6 +622,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void openWebView(String origin, String fullUrl) {
         currentOrigin = origin;
+        // 新的一次连接：作废挂起的自动重试、重试计数清零。
+        loadGen++;
+        autoRetry = 0;
         // 每次连接（手输 / 扫码 / 地址簿切换 / 网页改地址）都把 origin 记进地址簿，
         // 同一 origin 只留一条并置为最近使用——它是「我常连哪几台电脑」的索引。
         rememberOrigin(origin);
@@ -616,6 +637,33 @@ public class MainActivity extends AppCompatActivity {
         }
         webView.setWebViewClient(client());
         webView.loadUrl(fullUrl != null ? fullUrl : origin + "/mobile");
+    }
+
+    /**
+     * 首屏连不上时的自动重连：退避重试若干次（1s/2s/4s/8s/16s），仍不通才给离线页。
+     *
+     * 应用内更新装完会自动重启，重启那一刻服务器常常还没就绪（电脑端也在重启、
+     * 或网络刚连上）。自己多试几遍，多数情况就接上了——用户看到的是「重启完自己
+     * 连回去了」，而不是一张要手动点的离线页。
+     */
+    private void scheduleAutoRetry(String offlineMessage) {
+        final String origin = currentOrigin;
+        if (origin == null) {
+            showOffline(offlineMessage);
+            return;
+        }
+        if (autoRetry >= AUTO_RETRY_MAX) {
+            showOffline(offlineMessage);
+            return;
+        }
+        autoRetry++;
+        final int gen = loadGen;
+        final long delay = 1000L << (autoRetry - 1); // 1s 2s 4s 8s 16s
+        webView.postDelayed(() -> {
+            // 期间换了地址或已被放弃：这次重试作废。
+            if (gen != loadGen || currentOrigin == null || isFinishing()) return;
+            webView.loadUrl(origin + "/mobile");
+        }, delay);
     }
 
     private WebViewClient client() {
@@ -648,7 +696,7 @@ public class MainActivity extends AppCompatActivity {
                 // 只管主框架首屏失败（子资源失败不该把整页换成离线页）
                 if (request == null || !request.isForMainFrame()) return;
                 CharSequence desc = error == null ? null : error.getDescription();
-                showOffline(desc == null || desc.isEmpty()
+                scheduleAutoRetry(desc == null || desc.isEmpty()
                         ? null
                         : "没能连接服务器：" + desc + "\n请确认电脑端正在运行、地址与 Wi-Fi 都没问题。");
             }
@@ -656,6 +704,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 webReady = true;
+                autoRetry = 0; // 连上了：自动重连计数清零
             }
         };
     }
@@ -1138,8 +1187,12 @@ public class MainActivity extends AppCompatActivity {
                 Intent i = new Intent(Intent.ACTION_VIEW);
                 i.setDataAndType(uri, "application/vnd.android.package-archive");
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                // 装完把小五自动拉起来：安装会替换本包并杀掉当前进程，「装完再启动」
+                // 的代码不会执行——只能等系统的 PACKAGE_ADDED 广播（见
+                // UpdateRestartReceiver）。先把标记记上。
+                prefs.edit().putBoolean(KEY_RESTART_AFTER_UPDATE, true).apply();
                 startActivity(i);
-                notifyUpdateEvent("installing", 0, 0, "");
+                notifyUpdateEvent("installing", 0, 0, "安装完成后小五会自动重启");
             } catch (Exception e) {
                 toast("拉起安装器失败：" + (e.getMessage() == null ? e : e.getMessage()));
                 notifyUpdateEvent("error", 0, 0, "拉起安装器失败，请重试");

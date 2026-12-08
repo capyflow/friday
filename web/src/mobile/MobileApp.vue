@@ -17,6 +17,7 @@ import MobileNotifications from './MobileNotifications.vue'
 import MobileScan from './MobileScan.vue'
 import MobileServerField from './MobileServerField.vue'
 import MobileAbout from './MobileAbout.vue'
+import MobileUpdate from './MobileUpdate.vue'
 import { addrToOrigin, parseScan } from './server.js'
 import { connectTo, currentOrigin } from './native.js'
 import { watchKeyboard } from './keyboard.js'
@@ -31,8 +32,10 @@ const filesOpen = ref(false) // 会话内「对话 ↔ 文件」切换
 const scanning = ref(false) // 扫码页开关（服务器不在线时换电脑用）
 const srvAddr = ref('') // 服务器地址输入框（host:port 形态）
 const offline = ref(false) // 上次探测是否失败（失败时离线卡片才允许换服务器）
-const menuOpen = ref(false) // 头部「⋯」菜单（关于与更新 / 退出登录）
+const menuOpen = ref(false) // 头部「⋯」菜单（检查更新 / 关于与更新 / 退出登录）
 const aboutOpen = ref(false) // 「关于与更新」弹层
+const updateOpen = ref(false) // 「检查更新」弹层（对齐桌面端的应用菜单项）
+const retrying = ref(false) // 正在自动重连（服务器还没就绪）
 
 // 当前服务器的 host:port —— 地址输入框的初值。
 function currentAddr() {
@@ -63,6 +66,35 @@ function onScanned(text) {
 // 地址输入框里的值 → origin。端口由用户自己定，不替他补。
 function srvOrigin() {
   return addrToOrigin(srvAddr.value, location.protocol === 'http:' ? 'http:' : 'https:')
+}
+
+// 自动重连：前几遍快速退避（2s/4s/8s），之后放慢到 15s 一遍。
+//
+// 为什么需要：更新装完会自动重启小五，重启那一刻电脑端可能还没就绪；而离线壳
+// （service worker）让页面照样打得开——于是变成「页面能开、接口连不上」，壳侧
+// 的加载重试不会触发，得前端自己再试。服务器一恢复，页面自己回到主界面。
+const AUTO_RETRY_DELAYS = [2000, 4000, 8000]
+const AUTO_RETRY_SLOW = 15000
+// 上限约 4.5 分钟：够覆盖「电脑端慢半拍才起来」，又不至于永远挂着。
+const AUTO_RETRY_MAX = 20
+let autoRetryIdx = 0
+let autoTimer = null
+
+function scheduleAutoRetry() {
+  if (autoRetryIdx >= AUTO_RETRY_MAX) return
+  const delay = autoRetryIdx < AUTO_RETRY_DELAYS.length
+    ? AUTO_RETRY_DELAYS[autoRetryIdx]
+    : AUTO_RETRY_SLOW
+  autoRetryIdx++
+  clearTimeout(autoTimer)
+  autoTimer = setTimeout(() => { boot() }, delay)
+}
+
+// 手动重试：把自动重连的计数清零，从第一档退避重新开始。
+function retryNow() {
+  autoRetryIdx = 0
+  clearTimeout(autoTimer)
+  boot()
 }
 
 async function boot() {
@@ -103,10 +135,18 @@ async function boot() {
     }
     phase.value = 'main' // 探测结束（登录与否交给 store.loggedIn 分流），离开启动屏
     offline.value = false
+    // 连上了：重试计数清零（下次再掉线重新开始退避）。
+    autoRetryIdx = 0
+    retrying.value = false
+    clearTimeout(autoTimer)
   } catch (e) {
     offline.value = true
     bootErr.value = e.message || String(e)
     srvAddr.value = currentAddr() // 离线页的地址输入框初值：当前服务器
+    // 离线卡片照旧立刻给出来（用户马上知道发生了什么），同时后台继续自己重连：
+    // 服务器恢复后不用人管，页面自己回到主界面。
+    retrying.value = true
+    scheduleAutoRetry()
   }
 }
 // 键盘弹起 / 收起探测：给 <html> 挂 .kb-open，底部导航随之收起（见 keyboard.js、mobile.css）。
@@ -132,6 +172,7 @@ onBeforeUnmount(() => {
   stopPush()
   stopApprovals()
   if (stopKb) { stopKb(); stopKb = null }
+  clearTimeout(autoTimer)
 })
 
 function logout() {
@@ -166,9 +207,10 @@ watch(tab, v => {
           <p class="m-offline-detail">{{ bootErr }}</p>
           <p class="m-offline-hint">请确认电脑上的 Friday 正在运行、手机与电脑连的是同一个 Wi-Fi，
             地址不对可以换一个或扫码重连。</p>
+          <p v-if="retrying" class="m-offline-hint">正在自动重连服务器，恢复了会自己回到主界面。</p>
           <MobileServerField v-model="srvAddr" @scan="scanning = true" />
           <div class="m-offline-acts">
-            <button class="m-btn primary" type="button" @click="boot">重试连接</button>
+            <button class="m-btn primary" type="button" @click="retryNow">重试连接</button>
           </div>
         </div>
       </template>
@@ -193,6 +235,9 @@ watch(tab, v => {
             <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
           </button>
           <div v-if="menuOpen" class="m-menu" role="menu" @click.stop>
+            <!-- 检查更新单独一项：对齐桌面端应用菜单里的「检查更新…」，不用先
+                 打开「关于与更新」再找。远程更新 APP 走的就是这一条路。 -->
+            <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; updateOpen = true">检查更新</button>
             <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; aboutOpen = true">关于与更新</button>
             <button class="m-menu-item" type="button" role="menuitem" @click="logout">退出登录</button>
           </div>
@@ -255,6 +300,9 @@ watch(tab, v => {
 
     <!-- 关于与更新（头部 ⋯ 菜单进入） -->
     <MobileAbout v-if="aboutOpen" @close="aboutOpen = false" />
+
+    <!-- 检查更新（头部 ⋯ 菜单进入；装完壳会自动重启并重新连接） -->
+    <MobileUpdate v-if="updateOpen" @close="updateOpen = false" />
 
     <!-- 轻提示与弹窗（与桌面同一套 store） -->
     <div id="m-toast" :class="{ show: toastState.show, err: toastState.err }" role="status" aria-live="polite">{{ toastState.text }}</div>

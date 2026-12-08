@@ -26,6 +26,18 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- 更新完成后自动把小五拉起来：系统换包后广播 PACKAGE_ADDED，由它延迟
+             几秒重启（见 UpdateRestartReceiver）。PACKAGE_ADDED 是系统保护广播，
+             只有系统能发，第三方应用伪造不了，所以这里 exported=true。 -->
+        <receiver
+            android:name=".UpdateRestartReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_ADDED" />
+                <data android:scheme="package" />
+            </intent-filter>
+        </receiver>
+
         <!-- adjustResize：键盘弹起只把窗口压矮——WebView 高度变小，输入框跟着浮到键盘
              上沿，头部与列表留在原位。缺这一项时系统按 adjustPan 处理，整个窗口被顶上去，
              整页 UI 一起浮动。keyboardHidden 仍留在 configChanges 里：键盘开关不该重建
