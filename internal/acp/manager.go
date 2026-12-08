@@ -1192,9 +1192,11 @@ func (m *Manager) routeEvent(ps *procState, ev acp.SessionNotification) {
 	if len(sinks) == 0 {
 		// 轮已收尾（接收器在轮末清空）：minimax-code 0.8.4 的 usage_update 在
 		// prompt 返回后才由 session.finish 异步补发，轮末落盘已经发生——把迟到
-		// 的水位并进投影并落盘，否则上下文占用与成本永远缺这一块（老版本在轮内
-		// 上报，不受影响）。只认 usage_update，其余迟到事件丢弃（时间线已收尾）。
-		if u := ev.Update.UsageUpdate; u != nil && u.Size > 0 {
+		// 的水位并进投影并落盘（只认 usage_update，其余迟到事件丢弃，时间线已
+		// 收尾）。合理性检查：used > size 说明这条上报是「累计消耗」语义而非
+		// 「当前占用」（0.8.4 的 getSessionUsage 就是累计），并进投影只会产出
+		// 242% 这种荒谬值——丢弃，宁可缺席也不猜。
+		if u := ev.Update.UsageUpdate; u != nil && u.Size > 0 && u.Used > 0 && u.Used <= u.Size {
 			m.mu.Lock()
 			if th := m.threads[thID]; th != nil {
 				th.ContextUsed = u.Used
@@ -2680,21 +2682,21 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		// 投影此刻覆盖到的事件序号（轮末收尾事件 turn.end 在落盘之后才广播，不算
 		// 在内）。与落盘放在同一把锁里：读投影的人拿到的「内容 + 序号」必然配套。
 		m.projSeqs[id] = m.seqs[acpSession(id)]
-		// 上下文水位：优先用 agent 的 usage_update（轮内上报，最准）；没有就用
-		// 本轮标准用量与模型元数据里的窗口兜底——minimax-code 0.8.4 实测只回
-		// PromptResponse.Usage、usage_update 要等 session.finish 之后才补发，
-		// 只靠前者的话水位整块缺席（前端「上下文占用」永远不显示）。
+		// 上下文水位：只在 agent 报了合理值时写（used ≤ size）。minimax-code
+		// 0.8.4 的 PromptResponse.Usage 是**整轮内多次模型调用的累计**（cacheRead
+		// 一轮 1.2M、下一轮 720k，远超窗口）——拿它当「当前上下文占用」除以窗口
+		// 会得出 242% 这种荒谬值，宁可缺席也不猜。窗口本身可靠（模型元数据
+		// contextLimit），size 单独写，前端据此显示「窗口 Nk · 占用未上报」。
 		used, size, cost, _ := sink.context()
 		if size == 0 {
-			if limit := contextLimitFor(lv.getModelState()); limit > 0 {
-				size = limit
-				used = int(result.In + result.CacheRead + result.Out)
-			}
+			size = contextLimitFor(lv.getModelState())
 		}
-		if size > 0 {
+		if size > 0 && used > 0 && used <= size {
 			current.ContextUsed = used
 			current.ContextSize = size
 			current.ContextCost = cost
+		} else if size > 0 {
+			current.ContextSize = size
 		}
 		if serr := m.saveLocked(); serr != nil {
 			log.Printf("[智能体] 投影落盘失败: %v", serr)

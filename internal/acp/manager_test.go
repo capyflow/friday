@@ -4053,8 +4053,10 @@ func TestLateUsageUpdateMergedIntoProjection(t *testing.T) {
 	})
 }
 
-// agent 完全不报 usage_update（0.8.4 轮内行为）：用本轮标准 usage 与模型元数据
-// 里的 contextLimit 兜底，上下文水位不缺席（前端「上下文占用」据此渲染）。
+// agent 完全不报 usage_update（0.8.4 轮内行为）：窗口从模型元数据的
+// contextLimit 兜底写入，但**占用不推算**——它的标准 usage 是整轮内多次模型
+// 调用的累计（cacheRead 一轮 1.2M、下一轮 720k，远超窗口），拿来当「当前占用」
+// 除以窗口会得出 242% 这种荒谬值。宁可只显示窗口，也不猜。
 func TestContextLevelFallsBackToModelLimit(t *testing.T) {
 	f := &fakeAgent{
 		models: map[string]any{
@@ -4081,8 +4083,7 @@ func TestContextLevelFallsBackToModelLimit(t *testing.T) {
 	if got.ContextSize != 512000 {
 		t.Fatalf("窗口应回退到模型元数据 contextLimit=512000，实际 %d", got.ContextSize)
 	}
-	// 本轮标准 usage：fakeAgent 固定 inputTokens=10 / outputTokens=5（无 cache）
-	if got.ContextUsed != 15 {
-		t.Fatalf("占用应回退为本轮 in+cache+out=15，实际 %d", got.ContextUsed)
+	if got.ContextUsed != 0 {
+		t.Fatalf("标准 usage 是累计消耗语义，不应写进占用，实际 %d", got.ContextUsed)
 	}
 }

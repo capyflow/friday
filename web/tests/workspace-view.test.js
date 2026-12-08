@@ -513,7 +513,7 @@ describe('工作区页：两级栏与投影', () => {
   it('agent 自报上下文时，composer 左组出现只读水位 chip，点开看 used/size', async () => {
     data.threads = [{ ...thread, contextUsed: 12000, contextSize: 30000 }]
     await show()
-    const chip = wrapper.get('[aria-label="上下文使用率"]')
+    const chip = wrapper.get('[aria-label="上下文使用情况"]')
     expect(chip.text()).toContain('40%')
     await chip.trigger('click')
     expect(wrapper.get('#agCtxPopover').text()).toContain('占用约 12k / 窗口 30k tokens')
@@ -529,7 +529,7 @@ describe('工作区页：两级栏与投影', () => {
   it('上下文弹层里总结并新开：建续会话、选中并带交接说明', async () => {
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用率"]').trigger('click')
+    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
     // 弹层里第一个键现在是交接目标的下拉，按键文案找交接那颗
     await wrapper.findAll('#agCtxPopover button').find(b => b.text() === '总结并新开').trigger('click')
     await flushPromises()
@@ -541,7 +541,7 @@ describe('工作区页：两级栏与投影', () => {
 
   it('agent 未上报上下文时不显示水位 chip', async () => {
     await show()
-    expect(wrapper.find('[aria-label="上下文使用率"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="上下文使用情况"]').exists()).toBe(false)
   })
 
   it('输入框挂载为可用的 ChatComposer（textarea，可输入）', async () => {
@@ -1830,7 +1830,7 @@ describe('工作区页：附件展示与预览', () => {
   it('总结并新开可以换 agent：下拉选谁就交给谁，并提示档位不沿用', async () => {
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用率"]').trigger('click')
+    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
     // 打开交接目标下拉，挑 opencode
     await wrapper.get('#agCtxPopover .selbox-trigger').trigger('click')
     await flushPromises()
@@ -1853,7 +1853,7 @@ describe('工作区页：附件展示与预览', () => {
       { name: 'opencode', command: 'opencode', enabled: false }] }
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用率"]').trigger('click')
+    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
     await wrapper.get('#agCtxPopover .selbox-trigger').trigger('click')
     await flushPromises()
     const opt = wrapper.findAll('.selbox-opt').find(o => o.text().includes('opencode'))

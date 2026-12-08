@@ -296,6 +296,10 @@ function capIcon(kind) { return CAP_ICON[kind] || CAP_ICON.other }
    就整块缺席（与主对话那个带压缩/清除的 chip 区分开）。 */
 const ctxOpen = ref(false)
 const ctxWrap = ref(null)
+// 水位两种形态：agent 报了合理的 used（≤ size）→ 百分比；只知窗口（minimax
+// 0.8.4 的 usage_update 是累计消耗语义，后端已把不合理值丢弃）→ 只显示窗口大小。
+const ctxHasUsage = computed(() =>
+  !!ctx.value && ctx.value.used > 0 && ctx.value.used <= ctx.value.size)
 const ctxPct = computed(() => (ctx.value ? Math.round(ctx.value.used / ctx.value.size * 100) : 0))
 const ctxBarPct = computed(() => Math.min(ctxPct.value, 100)) // 超窗时进度条封顶，数字照实显示
 const ctxHot = computed(() => !!ctx.value && ctxPct.value >= 95)
@@ -1979,14 +1983,15 @@ function previewImages(urls, at = 0) {
                 <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
               </button>
               <input type="file" ref="fileInput" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onFilesPicked">
-              <!-- 上下文水位：agent 自报的窗口占用，常驻只读；未上报就不出现 -->
+              <!-- 上下文水位：agent 自报的窗口占用，常驻只读；没报占用时只显示窗口 -->
               <button v-if="ctx" class="ib-btn ctx-btn" :class="[ctxHot ? 'hot' : '', { active: ctxOpen }]"
-                      aria-label="上下文使用率" aria-haspopup="true"
-                      :title="'上下文占用 ' + ctxPct + '%（agent 自报），点击查看'"
+                      aria-label="上下文使用情况" aria-haspopup="true"
+                      :title="ctxHasUsage ? '上下文占用 ' + ctxPct + '%（agent 自报），点击查看'
+                            : '上下文窗口 ' + fmtTokens(ctx.size) + ' tokens（agent 未上报占用），点击查看'"
                       @click.stop="toggleCtx">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 16 9 5 9-5"/><path d="m3 12 9 5 9-5"/></svg>
-                <span class="ctx-short">{{ ctxPct }}%</span>
+                <span class="ctx-short">{{ ctxHasUsage ? ctxPct + '%' : fmtTokens(ctx.size) }}</span>
               </button>
               <!-- 会话能力 chips（统一清单，agent 报什么显示什么；不支持的自动缺席） -->
               <button v-if="capsLoading && !caps" class="ib-btn ctx-btn model-btn" disabled
@@ -2029,13 +2034,21 @@ function previewImages(urls, at = 0) {
           <!-- 上下文弹层：agent 自报的窗口水位，只读；ACP 无压缩/清除接口 -->
           <div v-if="ctx" v-show="ctxOpen" ref="ctxWrap" class="popover ctx-popover" id="agCtxPopover">
             <div class="popover-title pop-anim">上下文</div>
-            <div class="ctx-meter pop-anim" :class="ctxHot ? 'hot' : ''">
-              <div class="ctx-fill" :style="{ width: ctxBarPct + '%' }"></div>
-            </div>
-            <p class="ctx-line pop-anim">
-              <b>{{ ctxPct }}%</b>
-              <span class="meta">占用约 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens（agent 自报）</span>
-            </p>
+            <template v-if="ctxHasUsage">
+              <div class="ctx-meter pop-anim" :class="ctxHot ? 'hot' : ''">
+                <div class="ctx-fill" :style="{ width: ctxBarPct + '%' }"></div>
+              </div>
+              <p class="ctx-line pop-anim">
+                <b>{{ ctxPct }}%</b>
+                <span class="meta">占用约 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens（agent 自报）</span>
+              </p>
+            </template>
+            <template v-else>
+              <p class="ctx-line pop-anim">
+                <b>{{ fmtTokens(ctx.size) }}</b>
+                <span class="meta">上下文窗口 tokens；agent 未上报占用（其用量上报是累计消耗语义，不可折算），窗口来自模型元数据。</span>
+              </p>
+            </template>
             <div class="perm-foot pop-anim">
               数字来自 agent 的 usage_update，上下文由 agent 的会话自己管理；ACP 协议不提供压缩或清除，重开会话会丢历史。
             </div>
