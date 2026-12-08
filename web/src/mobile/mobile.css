@@ -439,3 +439,34 @@ html[data-theme="dark"] .m-queued-chip { background: rgba(251, 146, 60, .14); co
 .m-statusbar.st-queue { background: rgba(234, 88, 12, .07); }
 .m-statusbar.st-ok { background: rgba(22, 163, 74, .07); }
 .ss-badge.ss-mobile { font-size: 10.5px; padding: 3px 6px; }
+
+/* ---------- 头部 ⋯ 菜单 ---------- */
+.m-menu-mask { position: fixed; inset: 0; z-index: 70; }
+.m-menu {
+  position: absolute; top: calc(10px + env(safe-area-inset-top)); right: 10px; z-index: 71;
+  min-width: 132px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 12px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.18);
+  display: flex; flex-direction: column;
+}
+.m-menu-item {
+  text-align: left; padding: 10px 12px; font-size: 14px; border: 0; background: none;
+  color: var(--fg); border-radius: 8px;
+}
+.m-menu-item:active { background: var(--bg-muted); }
+
+/* ---------- 关于与更新 ---------- */
+.m-sheet-head { display: flex; align-items: center; justify-content: space-between; }
+.m-sheet-head h3 { font-size: 16px; margin: 0; }
+.m-about-body { display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+.m-about-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.m-about-row span { color: var(--muted-fg); font-size: 13px; }
+.m-about-row b { font-weight: 600; word-break: break-all; text-align: right; }
+.m-about-err { font-size: 13px; color: var(--danger); line-height: 1.5; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-about-state { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.m-about-state p { margin: 0; font-size: 14px; }
+.m-about-dl { display: flex; flex-direction: column; gap: 6px; }
+.m-about-bar {
+  height: 6px; border-radius: 4px; background: var(--bg-muted); overflow: hidden;
+}
+.m-about-bar i { display: block; height: 100%; background: var(--primary); transition: width .2s ease; }
+.m-about-link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }

@@ -16,6 +16,7 @@ import MobileFiles from './MobileFiles.vue'
 import MobileNotifications from './MobileNotifications.vue'
 import MobileScan from './MobileScan.vue'
 import MobileServerField from './MobileServerField.vue'
+import MobileAbout from './MobileAbout.vue'
 import { addrToOrigin, parseScan } from './server.js'
 import { connectTo, currentOrigin } from './native.js'
 import { watchKeyboard } from './keyboard.js'
@@ -30,6 +31,8 @@ const filesOpen = ref(false) // 会话内「对话 ↔ 文件」切换
 const scanning = ref(false) // 扫码页开关（服务器不在线时换电脑用）
 const srvAddr = ref('') // 服务器地址输入框（host:port 形态）
 const offline = ref(false) // 上次探测是否失败（失败时离线卡片才允许换服务器）
+const menuOpen = ref(false) // 头部「⋯」菜单（关于与更新 / 退出登录）
+const aboutOpen = ref(false) // 「关于与更新」弹层
 
 // 当前服务器的 host:port —— 地址输入框的初值。
 function currentAddr() {
@@ -132,6 +135,7 @@ onBeforeUnmount(() => {
 })
 
 function logout() {
+  menuOpen.value = false
   api('POST', '/api/logout', {}).catch(() => {})
   setToken('')
   store.loggedIn = false
@@ -182,10 +186,18 @@ watch(tab, v => {
           <span v-if="store.username" class="m-dim">{{ store.username }}</span>
         </div>
         <div class="m-head-acts">
-          <button class="m-ico-btn" type="button" aria-label="退出登录" title="退出登录" @click="logout">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <!-- 退出登录原来是唯一图标入口，现在收进 ⋯ 菜单：给「关于与更新」让位
+               （应用内更新入口放菜单里，符合移动端惯例）。点别处关菜单。 -->
+          <button class="m-ico-btn" type="button" aria-label="更多" title="更多"
+                  :aria-expanded="menuOpen" @click.stop="menuOpen = !menuOpen">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
           </button>
+          <div v-if="menuOpen" class="m-menu" role="menu" @click.stop>
+            <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; aboutOpen = true">关于与更新</button>
+            <button class="m-menu-item" type="button" role="menuitem" @click="logout">退出登录</button>
+          </div>
         </div>
+        <div v-if="menuOpen" class="m-menu-mask" @click="menuOpen = false"></div>
       </header>
 
       <main class="m-body">
@@ -240,6 +252,9 @@ watch(tab, v => {
 
     <!-- 扫码页（服务器不在线时换电脑用） -->
     <MobileScan v-if="scanning" @scanned="onScanned" @close="scanning = false" />
+
+    <!-- 关于与更新（头部 ⋯ 菜单进入） -->
+    <MobileAbout v-if="aboutOpen" @close="aboutOpen = false" />
 
     <!-- 轻提示与弹窗（与桌面同一套 store） -->
     <div id="m-toast" :class="{ show: toastState.show, err: toastState.err }" role="status" aria-live="polite">{{ toastState.text }}</div>

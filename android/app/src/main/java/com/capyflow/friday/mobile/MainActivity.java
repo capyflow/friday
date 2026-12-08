@@ -853,6 +853,167 @@ public class MainActivity extends AppCompatActivity {
                 startScan();
             });
         }
+
+        /* ---------- 应用内更新（见 docs/APP-UPDATE.md §七） ---------- */
+
+        /** 壳版本名（与 latest.json.version、APK 文件名同口径，构建时注入）。 */
+        @JavascriptInterface
+        public String getVersionName() {
+            return BuildConfig.VERSION_NAME;
+        }
+
+        /** 壳版本码：系统安装器判断「能不能覆盖安装」的依据。 */
+        @JavascriptInterface
+        public int getVersionCode() {
+            return BuildConfig.VERSION_CODE;
+        }
+
+        /** 已授权「安装未知应用」？未授权时页面先引导去授权，再回来点安装。 */
+        @JavascriptInterface
+        public boolean canInstall() {
+            // minSdk 26（Android 8.0）：canRequestPackageInstalls 恒可用
+            return getPackageManager().canRequestPackageInstalls();
+        }
+
+        /** 跳「安装未知应用」授权页（本包的），用户授权后回来再点一次安装。 */
+        @JavascriptInterface
+        public void openInstallPermissionSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            android.net.Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Exception e) {
+                    toast("打不开授权设置，请到系统设置里手动允许安装应用");
+                }
+            });
+        }
+
+        /**
+         * 下载 APK 并拉起系统安装器。URL 只接受 https（清单来自内核 /api/update，
+         * 资产地址由它给出）；下载在后台线程，进度与结果经
+         * window.__fridayUpdateEvent({state, received, total, message}) 回传页面
+         * （网页侧封装见 native.js 的 onUpdateEvent）。
+         *
+         * 不做静默安装：下载校验完成后必然经过系统安装器确认（docs/APP-UPDATE.md §一.3）。
+         */
+        @JavascriptInterface
+        public void downloadAndInstall(String url, String sha256, String version) {
+            final String fUrl = url == null ? "" : url.trim();
+            final String fSha = sha256 == null ? "" : sha256.trim();
+            final String fVer = version == null ? "" : version.trim();
+            if (!fUrl.startsWith("https://")) {
+                notifyUpdateEvent("error", 0, 0, "更新地址不是 https，已拒绝下载");
+                return;
+            }
+            if (fSha.length() != 64) {
+                notifyUpdateEvent("error", 0, 0, "更新清单缺少有效的 sha256，已拒绝下载");
+                return;
+            }
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                // 先引导授权再下载：免得下载完了才发现装不了。
+                notifyUpdateEvent("permission", 0, 0, "需要「安装未知应用」授权");
+                return;
+            }
+            new Thread(() -> downloadUpdateApk(fUrl, fSha, fVer)).start();
+        }
+    }
+
+    /* ---------- 更新 APK 下载与安装 ---------- */
+
+    /** 单飞：同一时刻只允许一个更新下载任务（重复调用直接忽略，页面自己轮询事件）。 */
+    private volatile boolean updateDownloading = false;
+
+    /**
+     * 下载 → 校验 sha256 → FileProvider 拉起安装器。任何失败都删掉半成品并回传
+     * state=error，绝不把校验不过的包交给系统安装器。
+     */
+    private void downloadUpdateApk(String url, String expectSha, String version) {
+        if (updateDownloading) return;
+        updateDownloading = true;
+        java.io.File dst = null;
+        try {
+            java.io.File dir = new java.io.File(getCacheDir(), "update");
+            if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建更新目录");
+            // 清掉上一次没装成的旧包：同版本重装、半成品都不该留
+            for (java.io.File f : dir.listFiles()) f.delete();
+            dst = new java.io.File(dir, version + ".apk");
+
+            javax.net.ssl.HttpsURLConnection conn =
+                    (javax.net.ssl.HttpsURLConnection) new java.net.URL(url).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            if (code != 200) throw new Exception("下载失败：HTTP " + code);
+            long total = conn.getContentLength();
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long received = 0, lastTick = 0;
+            try (java.io.InputStream in = conn.getInputStream();
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    md.update(buf, 0, n);
+                    received += n;
+                    // 进度按 64KB 步进回传，不逐字节刷 WebView（evaluateJavascript 有开销）
+                    if (received - lastTick >= 64 * 1024 || (total > 0 && received >= total)) {
+                        lastTick = received;
+                        notifyUpdateEvent("downloading", received, total, "");
+                    }
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) sb.append(String.format("%02x", b));
+            if (!sb.toString().equalsIgnoreCase(expectSha)) {
+                dst.delete();
+                throw new Exception("更新包校验失败（sha256 不符），已删除下载文件");
+            }
+            notifyUpdateEvent("ready", received, total, "");
+            installUpdateApk(dst);
+        } catch (Exception e) {
+            if (dst != null) dst.delete();
+            notifyUpdateEvent("error", 0, 0, e.getMessage() == null ? "下载更新失败" : e.getMessage());
+        } finally {
+            updateDownloading = false;
+        }
+    }
+
+    /** 经 FileProvider 把 APK 交给系统安装器（用户在安装器里确认，进程会被杀掉）。 */
+    private void installUpdateApk(java.io.File apk) {
+        runOnUiThread(() -> {
+            try {
+                android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                        this, getPackageName() + ".fileprovider", apk);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, "application/vnd.android.package-archive");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                notifyUpdateEvent("installing", 0, 0, "");
+            } catch (Exception e) {
+                toast("拉起安装器失败：" + (e.getMessage() == null ? e : e.getMessage()));
+                notifyUpdateEvent("error", 0, 0, "拉起安装器失败，请重试");
+            }
+        });
+    }
+
+    /** 把更新事件回传网页（必须在 UI 线程调 evaluateJavascript）。 */
+    private void notifyUpdateEvent(String state, long received, long total, String message) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("state", state);
+                o.put("received", received);
+                o.put("total", total);
+                o.put("message", message == null ? "" : message);
+                webView.evaluateJavascript(
+                        "window.__fridayUpdateEvent && window.__fridayUpdateEvent(" + o + ");", null);
+            } catch (Exception e) {
+                // 页面已刷新/未注册回调：忽略，用户重开弹层重新检查即可
+            }
+        });
     }
 
     /** 把网页注册的回调 window.__fridayScanCallback 叫起来，把扫描结果交回网页。 */

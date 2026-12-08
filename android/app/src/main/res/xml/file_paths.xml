@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 更新 APK 的共享路径：只开 cacheDir/update/（更新包落这里）。
+     不开整个外部存储——FileProvider 开得越窄，误暴露面越小。 -->
+<paths>
+    <cache-path name="update" path="update/" />
+</paths>

@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 扫码配对（zxing-embedded 自带相机页） -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 应用内更新：下载 APK 后拉起系统安装器。必须显式声明；未授权时先跳系统设置。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="小五"
@@ -11,6 +13,18 @@
         android:theme="@style/Theme.AppCompat.Light.NoActionBar"
         android:usesCleartextTraffic="false"
         android:allowBackup="true">
+
+        <!-- 更新 APK 的 FileProvider：只开 cacheDir/update/，不开整个外部存储
+             （见 res/xml/file_paths.xml）。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!-- adjustResize：键盘弹起只把窗口压矮——WebView 高度变小，输入框跟着浮到键盘
              上沿，头部与列表留在原位。缺这一项时系统按 adjustPan 处理，整个窗口被顶上去，

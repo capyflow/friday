@@ -63,3 +63,42 @@ export function nativeScan(onResult) {
   }
   return nativeCall('scanQrCode') !== null
 }
+
+/* ---------- 应用内更新（见 docs/APP-UPDATE.md §七、§八） ---------- */
+
+// 壳版本 { name, code }；浏览器直访（无壳）返回 null——页面据此降级为
+// 「下载 APK」链接，并说明无法自动比较版本。
+export function appVersion() {
+  if (!hasNative()) return null
+  const name = nativeCall('getVersionName')
+  const code = nativeCall('getVersionCode')
+  if (!name) return null
+  return { name: String(name), code: typeof code === 'number' ? code : 0 }
+}
+
+// 已授权「安装未知应用」？无壳时 false（页面不显示安装按钮）。
+export function canInstall() {
+  return hasNative() ? nativeCall('canInstall') === true : false
+}
+
+// 跳系统「安装未知应用」授权页（本包）。授权后用户回来再点一次安装。
+export function openInstallSettings() {
+  if (hasNative()) nativeCall('openInstallPermissionSettings')
+}
+
+// 下载 APK 并拉起系统安装器。进度与结果经 onUpdateEvent 注册的回调回传；
+// 返回是否成功交给壳（无壳/调用失败返回 false，页面降级）。
+export function installUpdate(url, sha256, version) {
+  if (!hasNative()) return false
+  return nativeCall('downloadAndInstall', String(url || ''), String(sha256 || ''), String(version || '')) !== null
+}
+
+// 注册更新事件回调（壳经 window.__fridayUpdateEvent 回传）。
+// 事件形状：{ state: 'downloading'|'ready'|'installing'|'permission'|'error',
+//             received, total, message }。返回解绑函数。
+export function onUpdateEvent(cb) {
+  window.__fridayUpdateEvent = ev => {
+    try { cb(ev || {}) } catch { /* 回调异常不拖累壳侧 */ }
+  }
+  return () => { window.__fridayUpdateEvent = null }
+}
