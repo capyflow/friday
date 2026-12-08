@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3685,17 +3686,33 @@ func TestSubmitTurnRunsInBackground(t *testing.T) {
 	}
 }
 
-// TestSubmitTurnBusyDoesNotEnterAgent 撞上正在跑的一轮：这一轮**没有真正进入
-// agent**（不发任何事件），只回 queued，让前端自己的队列接手
-// （web/src/components/WorkspaceView.vue 的 enqueue/pumpQueue）。
-func TestSubmitTurnBusyDoesNotEnterAgent(t *testing.T) {
+// turnStarted 判断某轮是否已经真的开跑：发过提问、开始或收尾类事件才算。
+// 排队期间只有 turn.queued（它带 turnId，两端靠它把气泡挂上），那不算开跑。
+func turnStarted(col *eventCollector, turnID string) bool {
+	for _, ev := range col.withTurn(turnID) {
+		switch ev.Type {
+		case eventbus.TypeUserMessage, eventbus.TypeTurnStart, eventbus.TypeTurnEnd:
+			return true
+		}
+	}
+	return false
+}
+
+// TestSubmitTurnQueuesServerSide 撞上正在跑的一轮：这一轮排进**服务端**队列
+// （internal/acp/queue.go），回 queued + 真实位次；前一轮跑完后服务端自己把
+// 它开跑——不需要前端重发，手机端与桌面端看到的是同一条队列。
+func TestSubmitTurnQueuesServerSide(t *testing.T) {
 	f := &fakeAgent{}
 	release := make(chan struct{})
 	var once sync.Once
 	releaseFn := func() { once.Do(func() { close(release) }) }
 	t.Cleanup(releaseFn)
+	var calls int32
 	f.promptScript = func(*fakeConn, string) string {
-		<-release
+		// 只有第一轮阻塞：排队的那轮轮到时不该再等（否则测试永远等不到）。
+		if atomic.AddInt32(&calls, 1) == 1 {
+			<-release
+		}
 		return "end_turn"
 	}
 	m := newTestManager(t, nil, nil, f)
@@ -3725,45 +3742,143 @@ func TestSubmitTurnBusyDoesNotEnterAgent(t *testing.T) {
 	if second.Status != "queued" {
 		t.Fatalf("撞忙时应回 queued，实际 %q", second.Status)
 	}
+	if second.Position != 1 {
+		t.Fatalf("排队位次应为 1，实际 %d", second.Position)
+	}
 	if second.TurnID == "" || second.TurnID == first.TurnID {
-		t.Fatalf("撞忙的那一轮应有自己的 turnId（占位）: %+v", second)
+		t.Fatalf("排队的那一轮应有自己的 turnId: %+v", second)
 	}
 	if second.Session != "acp:"+th.ID {
 		t.Fatalf("会话 key 应为 acp:<threadID>，实际 %q", second.Session)
 	}
-	// 撞忙的这一轮没进 agent：不该有任何事件挂在它身上。
+	// 服务端队列里就有它了：两端看到的是同一份（位次也是真的）。
+	snap := m.QueueSnapshot(th.ID)
+	if len(snap.Items) != 1 || snap.Items[0].TurnID != second.TurnID ||
+		snap.Items[0].Position != 1 || snap.Items[0].Text != "排队的" {
+		t.Fatalf("队列快照应含这一条且位次为 1: %+v", snap)
+	}
+	// 还没轮到：此刻它没进 agent，不该有提问/开始这类事件。
 	time.Sleep(200 * time.Millisecond)
-	if evs := col.withTurn(second.TurnID); len(evs) != 0 {
-		t.Fatalf("撞忙的这一轮不应发事件: %+v", evs)
+	if turnStarted(col, second.TurnID) {
+		t.Fatalf("排队中的那一轮此刻不该开跑: %+v", col.withTurn(second.TurnID))
 	}
 
-	// 前一轮跑完后，这一轮就能开跑了（前端队列的 pumpQueue 就是这么做的）。
-	// 注意要重试：前一轮的串行锁是在 sendTurn 返回之后才释放的，"轮次结束"与
-	// "锁已释放"之间有个极窄的窗口——撞上了就再提交一次。
+	// 前一轮跑完：服务端自己把排队的这条开跑（前端不用重发）。
 	releaseFn()
-	var third SubmitResult
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		third, err = m.SubmitTurn(context.Background(), th.ID, "接着跑", nil, eventbus.Origin{})
-		if err != nil {
-			t.Fatalf("提交失败: %v", err)
-		}
-		if third.Status == "running" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("前一轮结束后应能开跑，实际 %q", third.Status)
-		}
-		time.Sleep(20 * time.Millisecond)
+	waitFor(t, 10*time.Second, "排队的那轮自动开跑并收尾", func() bool {
+		return col.sawEnd(second.TurnID)
+	})
+	if got := m.QueueSnapshot(th.ID); len(got.Items) != 0 {
+		t.Fatalf("跑完后队列应清空: %+v", got)
 	}
-	if third.Session != "acp:"+th.ID {
-		t.Fatalf("会话 key 应为 acp:<threadID>，实际 %q", third.Session)
+}
+
+// TestCancelQueuedRemovesFromQueue 撤掉一个还没开跑的排队项：服务端队列里
+// 没有了，两端同时生效（广播 turn.canceled）；重复撤同一要如实报错。
+func TestCancelQueuedRemovesFromQueue(t *testing.T) {
+	f := &fakeAgent{}
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	f.promptScript = func(*fakeConn, string) string {
+		<-release
+		return "end_turn"
 	}
-	// 等第三轮真正收尾再退出：提交式之后轮次在后台跑，测试先结束的话，
-	// 后台 goroutine 还会往临时目录里写（快照/投影），TempDir 清理就会
-	// 报「directory not empty」。等它的 turn.end 事件最准——那才是轮次真正走完。
-	waitFor(t, 10*time.Second, "第三轮收尾", func() bool {
-		return len(col.withTurn(third.TurnID)) > 0 && col.sawEnd(third.TurnID)
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	bus := eventbus.New(0, 0)
+	m.SetBus(bus)
+	sub, _, _ := bus.Subscribe("acp:"+th.ID, 0)
+	defer sub.Close()
+	col := &eventCollector{}
+	go col.run(sub)
+
+	if _, err := m.SubmitTurn(context.Background(), th.ID, "先跑这个", nil, eventbus.Origin{}); err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitFor(t, 3*time.Second, "第一轮开跑", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		lv := m.live[th.ID]
+		return lv != nil && lv.turnID != ""
+	})
+	second, err := m.SubmitTurn(context.Background(), th.ID, "不要这条", nil, eventbus.Origin{})
+	if err != nil {
+		t.Fatalf("撞忙不应算失败: %v", err)
+	}
+	if err := m.CancelQueued(th.ID, second.TurnID); err != nil {
+		t.Fatalf("撤队失败: %v", err)
+	}
+	if got := m.QueueSnapshot(th.ID); len(got.Items) != 0 {
+		t.Fatalf("撤掉后队列应为空: %+v", got)
+	}
+	if err := m.CancelQueued(th.ID, second.TurnID); err == nil {
+		t.Fatal("重复撤同一条应报错")
+	}
+	// 撤掉的那条不会再开跑。
+	releaseFn()
+	time.Sleep(400 * time.Millisecond)
+	if turnStarted(col, second.TurnID) {
+		t.Fatalf("撤掉的那轮不该再跑: %+v", col.withTurn(second.TurnID))
+	}
+}
+
+// TestQueuePauseHoldsTurnUntilResume 暂停队列：排队的条目停在队首前不跑；
+// 继续后服务端自己开跑。暂停状态在服务端（两端同步）。
+func TestQueuePauseHoldsTurnUntilResume(t *testing.T) {
+	f := &fakeAgent{}
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	var calls int32
+	f.promptScript = func(*fakeConn, string) string {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			<-release
+		}
+		return "end_turn"
+	}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	bus := eventbus.New(0, 0)
+	m.SetBus(bus)
+	sub, _, _ := bus.Subscribe("acp:"+th.ID, 0)
+	defer sub.Close()
+	col := &eventCollector{}
+	go col.run(sub)
+
+	if _, err := m.SubmitTurn(context.Background(), th.ID, "先跑这个", nil, eventbus.Origin{}); err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	waitFor(t, 3*time.Second, "第一轮开跑", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		lv := m.live[th.ID]
+		return lv != nil && lv.turnID != ""
+	})
+	second, err := m.SubmitTurn(context.Background(), th.ID, "排队的", nil, eventbus.Origin{})
+	if err != nil {
+		t.Fatalf("撞忙不应算失败: %v", err)
+	}
+	if err := m.SetQueuePaused(th.ID, true); err != nil {
+		t.Fatalf("暂停失败: %v", err)
+	}
+	if !m.QueueSnapshot(th.ID).Paused {
+		t.Fatal("快照应显示队列已暂停")
+	}
+	// 第一轮结束，但队列暂停着：排队的这条不该开跑。
+	releaseFn()
+	time.Sleep(500 * time.Millisecond)
+	if turnStarted(col, second.TurnID) {
+		t.Fatalf("暂停期间不该开跑: %+v", col.withTurn(second.TurnID))
+	}
+	// 继续：服务端接手把它跑掉。
+	if err := m.SetQueuePaused(th.ID, false); err != nil {
+		t.Fatalf("继续失败: %v", err)
+	}
+	waitFor(t, 10*time.Second, "继续后自动开跑并收尾", func() bool {
+		return col.sawEnd(second.TurnID)
 	})
 }
 

@@ -917,10 +917,9 @@ func (s *Server) workspaceMemoryScope(workspaceID string) (string, error) {
 // 两端都从 /api/events/stream?session=acp:<threadID> 读同一条流，不再是
 // "发起端独占"（以前只有发起请求的那条连接看得到）。
 //
-// 撞上正在跑的一轮时：这一轮**没有真正进入 agent**，后端不排队（队列在前端，
-// 见 web/src/components/WorkspaceView.vue 的 enqueue/pumpQueue——它支持编辑、
-// 删除、暂停队列，后端做不了也不该做两套），只回 202 + status=queued，
-// 让前端自己排队、稍后重发。
+// 撞上正在跑的一轮时：这一轮排进**服务端**队列（internal/acp/queue.go），
+// 回 202 + status=queued + position（服务端队列里的真实位次）。服务端依次
+// 开跑，两端看到的是同一条队列——不再各排各的。
 func (s *Server) handleAcpChat(ctx *vhttp.Context) error {
 	var req struct {
 		Message     string   `json:"message"`
@@ -974,12 +973,59 @@ func (s *Server) handleAcpChat(ctx *vhttp.Context) error {
 		"session": res.Session,
 	}
 	if res.Status == "queued" {
-		// 202：正忙，这一轮排到前端队列去了（契约 §2.1）。
-		// 不带 position：位次是**前端队列**里的位次，服务端不知道它排第几
-		//（这一轮压根没进服务端队列），前端自己算准。
+		// 202：正忙，这一轮排进了**服务端**队列（契约 §2.1）。
+		// position 是服务端队列里的真实位次：两端看到的是同一份数字。
+		body["position"] = res.Position
 		return ctx.JsonResponse(vhttp.Code{Code: http.StatusAccepted, MsgKey: "accepted"}, body)
 	}
 	return ctx.JsonResponse(vhttp.Codes.Success, body)
+}
+
+// handleAcpQueue 返回这条会话的服务端队列快照：GET /api/acp/threads/:id/queue。
+//
+// 排队在服务端（internal/acp/queue.go），两端拿到的是同一份——手机端与桌面端
+// 看到的排队项与位次完全一致，不需要各自再排一遍。
+func (s *Server) handleAcpQueue(ctx *vhttp.Context) error {
+	threadID := ctx.GinContext().Param("id")
+	return ctx.JsonResponse(vhttp.Codes.Success, s.acp.QueueSnapshot(threadID))
+}
+
+// handleAcpQueueCancel 撤掉一个还没开跑的排队项：
+// POST /api/acp/threads/:id/queue/cancel，body {"turnId":"..."}。
+//
+// 撤的是服务端队列里的那一条，两端同时生效（广播 turn.canceled）。
+func (s *Server) handleAcpQueueCancel(ctx *vhttp.Context) error {
+	var req struct {
+		TurnID string `json:"turnId"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest,
+			map[string]string{"error": `请求体须为 {"turnId": "..."}`})
+	}
+	threadID := ctx.GinContext().Param("id")
+	if err := s.acp.CancelQueued(threadID, req.TurnID); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"ok": true})
+}
+
+// handleAcpQueuePause 暂停/继续这条会话的队列：
+// POST /api/acp/threads/:id/queue/pause，body {"paused":true|false}。
+//
+// 暂停是**服务端**状态：执行器停在队首前，两端都看到这个状态。
+func (s *Server) handleAcpQueuePause(ctx *vhttp.Context) error {
+	var req struct {
+		Paused bool `json:"paused"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest,
+			map[string]string{"error": `请求体须为 {"paused": true|false}`})
+	}
+	threadID := ctx.GinContext().Param("id")
+	if err := s.acp.SetQueuePaused(threadID, req.Paused); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"ok": true, "paused": req.Paused})
 }
 
 // sseIdleTimeout 是事件流连接的空闲上限：这么久一个事件都没有就主动断开，

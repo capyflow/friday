@@ -109,6 +109,8 @@ beforeEach(() => {
   globalThis.__esReset()   // 每条用例从一条干净的事件连接开始
   turnSeq = 0
   turnLog.length = 0
+  queues = {}
+  running = {}
   fetchMock = vi.fn(chatFetch)
   vi.stubGlobal('fetch', fetchMock)
   vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() })
@@ -140,6 +142,26 @@ async function server(method, url, body) {
   const optMatch = url.match(/^\/api\/acp\/threads\/([^/]+)\/options$/)
   if (method === 'GET' && optMatch) {
     return json({ capabilities: data.caps[optMatch[1]] || [], session: data.session[optMatch[1]] })
+  }
+  // 队列在服务端：快照、撤一条、暂停/继续
+  const queueMatch = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue$/)
+  if (method === 'GET' && queueMatch) {
+    const q = queues[queueMatch[1]] || { items: [], paused: false }
+    return json({ items: q.items, paused: q.paused })
+  }
+  const queueCancel = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue\/cancel$/)
+  if (method === 'POST' && queueCancel) {
+    const q = queueOf(queueCancel[1])
+    q.items = q.items.filter(x => x.turnId !== body.turnId)
+    pushTurn(queueCancel[1], body.turnId, { type: 'turn.canceled', reason: '已撤掉' })
+    return json({ ok: true })
+  }
+  const queuePause = url.match(/^\/api\/acp\/threads\/([^/]+)\/queue\/pause$/)
+  if (method === 'POST' && queuePause) {
+    const q = queueOf(queuePause[1])
+    q.paused = !!body.paused
+    pushTurn(queuePause[1], '', { type: 'turn.queue', paused: q.paused })
+    return json({ ok: true, paused: q.paused })
   }
   if (method === 'GET' && url.startsWith('/api/acp/dirs')) {
     const path = decodeURIComponent(url.split('?path=')[1] || '')
@@ -403,20 +425,53 @@ async function pushText(text) {
 let turnSeq = 0
 const turnLog = []   // 每次提交记一条：{ tid, turnId }
 
+// ---------- 服务端替身里的排队（ACP 队列在服务端，两端同一份） ----------
+let queues = {}   // tid -> { items: [{ turnId, text, position, images }], paused }
+let running = {}  // tid -> 正在跑的那一轮 turnId
+
+function queueOf(tid) {
+  if (!queues[tid]) queues[tid] = { items: [], paused: false }
+  return queues[tid]
+}
+
+// nextQueued 模拟服务端：本轮了结后把队首放出去（队列暂停中就不放）。
+function nextQueued(tid) {
+  const q = queues[tid]
+  if (!q || q.paused || !q.items.length) return
+  const item = q.items.shift()
+  running[tid] = item.turnId
+  pushTurn(tid, item.turnId, { type: 'user.message', text: item.text })
+  pushTurn(tid, item.turnId, { type: 'turn.start' })
+}
+
 // chatResp 提交响应：只回 turnId 与状态
 function chatResp(tid, turnId) {
   return new Response(JSON.stringify({ body: { turnId, status: 'running', seq: 1, session: 'acp:' + tid } }),
     { headers: { 'Content-Type': 'application/json' } })
 }
 
-// chatFetch 是 fetch 的默认实现：chat POST 回一个 turnId（回复内容从事件流来）
-function chatFetch(url) {
+// chatFetch 是 fetch 的默认实现：chat POST 回一个 turnId（回复内容从事件流来）。
+// 会话正忙着时按服务端的规矩来：这一轮排进服务端队列，回 202 + status=queued +
+// 位次，并广播 turn.queued——前端不自己攒队列、不重发。
+function chatFetch(url, opts) {
   const m = typeof url === 'string' && url.match(/^\/api\/acp\/threads\/([^/]+)\/chat$/)
   if (!m) return new Response(JSON.stringify({ body: {} }), { headers: { 'Content-Type': 'application/json' } })
   turnSeq += 1
   const turnId = 't' + turnSeq
-  turnLog.push({ tid: m[1], turnId })
-  return chatResp(m[1], turnId)
+  const tid = m[1]
+  turnLog.push({ tid, turnId })
+  let text = ''
+  try { text = JSON.parse(opts && opts.body ? opts.body : '{}').message || '' } catch (e) { /* 不是 JSON 就当空 */ }
+  if (running[tid]) {
+    const q = queueOf(tid)
+    q.items.push({ turnId, text, position: q.items.length + 1, images: 0 })
+    const position = q.items.length
+    pushTurn(tid, turnId, { type: 'turn.queued', position, text })
+    return new Response(JSON.stringify({ body: { turnId, status: 'queued', position, seq: 1, session: 'acp:' + tid } }),
+      { status: 202, headers: { 'Content-Type': 'application/json' } })
+  }
+  running[tid] = turnId
+  return chatResp(tid, turnId)
 }
 
 // esFor 取某会话的事件连接：切走退订、重连后是新的一条（按创建顺序取最后一条）
@@ -443,7 +498,11 @@ async function startTurn(text, tid = 'th1') {
   // idle/interrupted——前端切回会话时据此判断能不能用投影覆盖本机缓冲。
   const th = data.threads.find(t => t.id === rec.tid)
   if (th) th.state = 'running'
-  const end = () => { if (th) th.state = 'idle' }
+  const end = () => {
+    if (th) th.state = 'idle'
+    delete running[rec.tid]
+    nextQueued(rec.tid)   // 服务端把队首放出去
+  }
   return {
     tid: rec.tid,
     turnId,
@@ -1209,125 +1268,82 @@ describe('一轮进行中切换会话', () => {
     held.close()
   })
 
-  it('回答进行中可以接着输入：这条进队列，本轮跑完才发出去', async () => {
+  it('回答进行中接着输入：这条排进服务端队列，两端看到同一位次', async () => {
     data.threads = [copy(thread), copy(second)]
     await show()
     const turnA = await startTurn('第一件事在跑', 'th1')
-    // 流式进行中：输入框仍可用，主键变成「加入队列」，此时不发第二个请求
+    // 流式进行中：输入框仍可用，主键变成「加入队列」
     const ta = wrapper.get('[aria-label="智能体输入"]')
     expect(ta.element.disabled).toBe(false)
     await ta.setValue('排队一')
     await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    await ta.setValue('排队二')
-    await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(wrapper.findAll('.qrow')).toHaveLength(2)
-    expect(wrapper.get('.qbar-head').text()).toContain('2 条排队中')
-    expect(wrapper.get('.qbar-head').text()).toContain('本轮跑完依次发出')
-    // 排队项也进了这条会话的时间线之外的地方：气泡还没出现
-    expect(timeline()).not.toContain('排队一')
-
-    turnA.close()                      // 本轮结束（事件流收尾）→ 队列里第一条上路
     await flushPromises(); await flushPromises()
-    if (fetchMock.mock.calls.length < 2) {
-      // 当前实现的 turn.end 只收尾、没触发 pumpQueue（见报告「源码缺陷 F」），
-      // 队列停在这儿；手动放行一次，验证队列本身是通的（顺序、内容都对）。
-      await wrapper.get('[aria-label="暂停发送队列"]').trigger('click')
-      await wrapper.get('[aria-label="继续发送队列"]').trigger('click')
-      await flushPromises(); await flushPromises()
-    }
+    // 提交照发：排队在服务端，不是本端攒着不发（一次运行、一次排队）
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body).message).toBe('排队一')
+    // 服务端回 202 + 位次：气泡标成「排队中 · 第 1 位」
+    expect(timeline()).toContain('排队中 · 第 1 位')
+    // 队列条来自服务端队列（turn.queued 广播）：两端同一份
     expect(wrapper.findAll('.qrow')).toHaveLength(1)
-    // 队列里的这条真的上路了：时间线里必须有它的提问气泡（用户报的「排队
-    // 自动发出后看不到自己问了什么」）。
-    expect(timeline()).toContain('排队一')
+    expect(wrapper.get('.qtext').text()).toBe('排队一')
+    expect(wrapper.get('.qbar-head').text()).toContain('1 条排队中')
 
-    const turnB = turnLog[1]             // 队列第一条上路后拿到的新一轮
-    pushTurn(turnB.tid, turnB.turnId, { type: 'turn.end' })   // 再下一条
-    await flushPromises(); await flushPromises()
-    if (fetchMock.mock.calls.length < 3) {
-      await wrapper.get('[aria-label="暂停发送队列"]').trigger('click')
-      await wrapper.get('[aria-label="继续发送队列"]').trigger('click')
-      await flushPromises(); await flushPromises()
-    }
-    expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(JSON.parse(fetchMock.mock.calls[2][1].body).message).toBe('排队二')
-    expect(wrapper.find('.qbar').exists()).toBe(false)
-  })
-
-  it('重放的上一轮收尾不会把刚放出去的排队项打回本地队列', async () => {
-    data.threads = [copy(thread)]
-    await show()
-    const turnA = await startTurn('第一轮')
-    await wrapper.get('[aria-label="智能体输入"]').setValue('排队项')
-    await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    turnA.close() // 第一轮结束 → 队列第一条自动上路
-    await flushPromises(); await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(timeline()).toContain('排队项')
-
-    // 订阅从投影序号续起时，上一轮的 turn.end 会被重放一次：它不能给刚开跑的
-    // 新一轮归位，否则气泡会被随后的投影覆盖冲掉（用户报的「排队自动发出的
-    // 问题没打印出来」）。
+    // 本轮结束：服务端把排队的这条开跑（前端不用重发）
     turnA.close()
-    await flushPromises()
-    expect(wrapper.find('[aria-label="停止本轮"]').exists()).toBe(true)
-    expect(timeline()).toContain('排队项')
-  })
-
-  it('刚发出的排队项遇到重拉投影时不丢提问', async () => {
-    data.threads = [copy(thread), copy(second)]
-    await show()
-    const turnA = await startTurn('第一轮')
-    await wrapper.get('[aria-label="智能体输入"]').setValue('排队项')
-    await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    turnA.close() // 本轮结束 → 排队项自动上路
     await flushPromises(); await flushPromises()
-    expect(timeline()).toContain('排队项')
-
-    // 服务端投影里还没有这一轮（要轮末才落盘），state 也还没翻 running：
-    // 这时切走再切回会重拉投影，不能把刚发出的提问冲掉。
-    data.threads.find(t => t.id === 'th1').state = 'idle'
-    await pickSession('第二件事')
-    await pickSession('第一件事')
-    expect(timeline()).toContain('排队项')
+    expect(fetchMock).toHaveBeenCalledTimes(2)      // 开跑走服务端，不经前端提交
+    expect(wrapper.find('.qbar').exists()).toBe(false) // 队首开跑 → 移出队列条
+    expect(timeline()).toContain('排队一')
+    expect(timeline()).not.toContain('排队中 · 第 1 位')
   })
 
-  it('队列可暂停、提到队首、取回编辑、撤掉与清空', async () => {
+  it('撤掉排队项：走服务端接口，两端同时生效', async () => {
     await show()
     const turnA = await startTurn('正在跑的', 'th1')
-    for (const t of ['第一条', '第二条', '第三条']) {
-      await wrapper.get('[aria-label="智能体输入"]').setValue(t)
-      await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    }
-    await flushPromises()
-    expect(wrapper.findAll('.qrow').map(r => r.get('.qtext').text())).toEqual(['第一条', '第二条', '第三条'])
-
-    // 提到队首
-    await wrapper.findAll('.qrow')[2].get('[aria-label="把这条提到队首"]').trigger('click')
-    expect(wrapper.findAll('.qrow').map(r => r.get('.qtext').text())).toEqual(['第三条', '第一条', '第二条'])
-    // 撤掉一条
-    await wrapper.findAll('.qrow')[1].get('[aria-label="撤掉这条"]').trigger('click')
-    expect(wrapper.findAll('.qrow').map(r => r.get('.qtext').text())).toEqual(['第三条', '第二条'])
-    // 取回编辑：文本回到输入框，队列少一条
-    await wrapper.findAll('.qrow')[0].get('[aria-label="取回这条编辑"]').trigger('click')
-    expect(wrapper.get('[aria-label="智能体输入"]').element.value).toBe('第三条')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('不要这条')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
     expect(wrapper.findAll('.qrow')).toHaveLength(1)
-
-    // 暂停：本轮跑完不该再发
-    await wrapper.get('[aria-label="暂停发送队列"]').trigger('click')
-    expect(wrapper.get('.qbar-head').text()).toContain('已暂停')
+    await wrapper.findAll('.qrow')[0].get('[aria-label="撤掉这条"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/cancel',
+      expect.objectContaining({ turnId: expect.any(String) }))
+    expect(wrapper.find('.qbar').exists()).toBe(false)
+    // 撤掉的那条不会被服务端跑起来
     turnA.close()
     await flushPromises(); await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('暂停与继续队列：服务端状态，两端同步', async () => {
+    await show()
+    const turnA = await startTurn('正在跑的', 'th1')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('排队的')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    await wrapper.get('[aria-label="暂停发送队列"]').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/pause', { paused: true })
+    expect(wrapper.get('.qbar-head').text()).toContain('已暂停')
+    // 暂停中：本轮跑完，服务端不放队首
+    turnA.close()
+    await flushPromises(); await flushPromises()
     expect(wrapper.findAll('.qrow')).toHaveLength(1)
-    // 继续：这才发出去
+    // 继续：服务端接手放出去
     await wrapper.get('[aria-label="继续发送队列"]').trigger('click')
     await flushPromises(); await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body).message).toBe('第二条')
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/queue/pause', { paused: false })
+  })
+
+  it('取回编辑：撤掉服务端那条，文本回到输入框', async () => {
+    await show()
+    await startTurn('正在跑的', 'th1')
+    await wrapper.get('[aria-label="智能体输入"]').setValue('改一改再发')
+    await wrapper.get('[aria-label="加入队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    await wrapper.findAll('.qrow')[0].get('[aria-label="取回这条编辑"]').trigger('click')
+    await flushPromises(); await flushPromises()
+    expect(wrapper.get('[aria-label="智能体输入"]').element.value).toBe('改一改再发')
+    expect(wrapper.findAll('.qrow')).toHaveLength(0)
   })
 
   it('清空队列；队列属于各自会话，切走再回来还在', async () => {
@@ -1336,16 +1352,18 @@ describe('一轮进行中切换会话', () => {
     const turnA = await startTurn('在跑的', 'th1')
     await wrapper.get('[aria-label="智能体输入"]').setValue('属于第一件事的排队')
     await wrapper.get('[aria-label="加入队列"]').trigger('click')
-    await flushPromises()
+    await flushPromises(); await flushPromises()
     await pickSession('第二件事')
     expect(wrapper.find('.qbar').exists()).toBe(false)  // 另一条会话看不到这条队列
     await pickSession('第一件事')
+    await flushPromises(); await flushPromises()
     expect(wrapper.get('.qtext').text()).toContain('属于第一件事的排队')
     await wrapper.get('[aria-label="清空队列"]').trigger('click')
+    await flushPromises(); await flushPromises()
     expect(wrapper.find('.qbar').exists()).toBe(false)
     turnA.close()
     await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(1) // 清空后不会再发
+    expect(fetchMock).toHaveBeenCalledTimes(2) // 清空后不会再被服务端跑
   })
 
   it('Esc：焦点在对话区时中断本轮；Esc 先收弹层、不误伤本轮', async () => {

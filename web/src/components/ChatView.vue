@@ -646,6 +646,9 @@ async function streamTurn({ url, body, userMsg, draft, prepare }) {
     }
     const r = data && data.body ? data.body : {}
     myTurnId = r.turnId || ''
+    // 乐观气泡带上 turnId：事件流按它归属，排队中的那条开跑时靠它把
+    // 「排队中」标记撤掉（没有它，标记会一直挂着）。
+    if (userMsg) userMsg.turnId = r.turnId || ''
     // 排队态：这一轮没能立刻开跑（另一端正在生成），先把气泡标成排队中。
     if (r.status === 'queued') {
       removeTyping()

@@ -518,6 +518,12 @@ type Manager struct {
 	// turnCancels 是在跑轮次的取消句柄（threadID → cancel）：内核关闭时
 	// 统一中止，不留悬挂的 goroutine。
 	turnCancels map[string]context.CancelFunc
+	// queues 是每个会话的服务端 FIFO 队列（threadID → 队列）：同一时刻只跑
+	// 一轮，后到的排队等着。两端看到的是同一条队列、同一份位次（见 queue.go）。
+	queues map[string]*turnQueue
+	// dispatching 标记该会话的队列执行器是否已起：起了就不再重复起，也表示
+	// 这条会话还有排队项要处理。
+	dispatching map[string]bool
 	lastCfg     config.AcpConfig // Reload 的差异比较基准
 	path        string           // acp-threads.json（工作区与会话同一份投影）
 	// inflight 记「正在跑的那一轮」的现场（见 inflight.go）：轮中途进程退出，
@@ -979,6 +985,8 @@ func NewManager(cfgFn func() config.AcpConfig, approver *approval.Queue, path st
 		projSeqs:    map[string]int64{},
 		turnLog:     map[string][]eventbus.Event{},
 		turnCancels: map[string]context.CancelFunc{},
+		queues:      map[string]*turnQueue{},
+		dispatching: map[string]bool{},
 		path:        path,
 		cfgFn:       cfgFn,
 		approver:    approver,
@@ -2259,24 +2267,27 @@ type SubmitResult struct {
 	// TurnID 是这一轮的 id。Status=queued 时它只是占位：真正开跑的那次
 	// 提交会拿到另一个 turnId，前端要用后者。
 	TurnID string `json:"turnId"`
-	// Status 是 "running"（已经开跑）或 "queued"（正忙，交给前端排队）。
+	// Status 是 "running"（已经开跑）或 "queued"（排进服务端队列等位次）。
 	Status string `json:"status"`
+	// Position 是排队位次（1 起），只有 Status=queued 时有意义。这是**服务端**
+	// 队列的位次——手机端与桌面端看到的是同一份数字。
+	Position int `json:"position,omitempty"`
 	// Seq 是这条会话当前的最新事件序号：前端拿它当订阅游标（契约 §2.1）。
 	Seq int64 `json:"seq"`
 	// Session 是会话 key：acp:<threadID>。
 	Session string `json:"session"`
 }
 
-// SubmitTurn 提交一轮对话（提交式）：会话空闲就起后台 goroutine 跑这一轮、
-// 立刻返回；正忙则**不**进入 agent，返回 Status=queued，让调用方（前端队列）
-// 稍后重发。
+// SubmitTurn 提交一轮对话（提交式）：入队后立刻返回——会话空闲就起后台 goroutine
+// 跑这一轮（Status=running），正忙则排进**服务端队列**（Status=queued + 真实位次）。
 //
-// 为什么忙的时候不在后端排队：队列在前端（web/src/components/WorkspaceView.vue
-// 的 enqueue/pumpQueue）——它支持编辑、删除、暂停队列这些交互，后端做不了，
-// 也不该留两套队列。后端只回答"此刻能不能开跑"，不能开跑就说清楚。
+// 为什么排队放在服务端：队列在前端（各端各存一份内存）时，手机端排的队桌面端
+// 看不见也管不了，两套队列各放各的，位次也对不上——双端同步是硬要求，客户端队列
+// 做不到。收进内核后两端看到的是同一条队列、同一份位次，发起端关掉页面也不影响
+// 排队项继续跑。
 //
-// busy 时这一轮**没有真正进入 agent**：不发 turn.start、不发任何事件，
-// 前端排队后重新 POST 会拿到一个新的 turnId。
+// 排队期间这一轮**还没进入 agent**：不发 turn.start，只广播 turn.queued（带
+// turnId 与位次）；真正开跑时由执行器广播 user.message。
 //
 // ctx 只用来带 trace 之类的值：断线/关页面不会中止这一轮（理由见 Send）。
 func (m *Manager) SubmitTurn(ctx context.Context, id, text string, imgs []Image, origin eventbus.Origin) (SubmitResult, error) {
@@ -2298,46 +2309,223 @@ func (m *Manager) SubmitTurn(ctx context.Context, id, text string, imgs []Image,
 	}
 	turnID := newTurnID()
 	session := acpSession(id)
-	// 撞忙？用 TryLock 试一下：拿不到锁说明这一轮正在跑。
-	// 不能阻塞等待——等下去的话手机端提问会像以前那样"一直思考中"，
-	// 既不知道在等什么也等不到结果（docs/MULTI-DEVICE-SYNC.md §2.3 缺陷 1）。
-	mu := m.threadLock(id)
-	if !mu.TryLock() {
-		// 排队：广播出去，另一端也看得见「有人排着队」。队列在发起端本地
-		// （能编辑/删除），所以不给 position——写死 1 会是假话。turnID 留空：
-		// 真正开跑时前端重新 POST 会拿到新 id，占位 id 只会让另一端多一条
-		// 对不上的气泡。
-		m.publish(session, eventbus.TypeTurnQueued, "", origin, map[string]any{
-			"text":   text,
-			"images": len(imgs),
-		})
-		return SubmitResult{
-			TurnID: turnID, Status: "queued",
-			Seq: m.currentSeq(session), Session: session,
-		}, nil
-	}
-	// 拿到锁：这一轮归我们跑。提问本身先广播——另一端得看到"手机端刚问了
-	// 个什么"，否则那边只会莫名其妙多出一段回答（契约 §2.4 的 user.message）。
-	seq := m.publish(session, eventbus.TypeUserMessage, turnID, origin, map[string]any{
-		"text":   text,
-		"images": len(imgs),
+	// 入队：队列空且这个会话没人在跑就立刻开跑，否则排到队尾等位次。
+	//
+	// 排队在服务端（见 queue.go）：入队即分配 turnId 并返回真实位次，两端看到
+	// 的是同一条队列。旧实现把队列放在各客户端的内存里（WorkspaceView 的
+	// enqueue/pumpQueue），手机端排的队桌面端看不见也管不了，两套队列各放各
+	// 的，谁先提交谁先跑——那不叫排队，叫抢。
+	status, position, err := m.enqueueTurn(ctx, id, &queuedTurn{
+		id: turnID, text: text, imgs: imgs, origin: origin,
+		enqueuedAt: time.Now(), ctx: ctx,
 	})
-	// 后台跑：HTTP 请求不等这一轮结束（提交式）。
-	go func() {
-		defer mu.Unlock()
-		if _, err := m.sendTurn(ctx, id, turnID, text, imgs, TurnHooks{}, origin); err != nil {
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	return SubmitResult{
+		TurnID: turnID, Status: status, Position: position,
+		Seq: m.currentSeq(session), Session: session,
+	}, nil
+}
+
+// 提交状态：running = 已经开跑，queued = 排进服务端队列等位次。
+const (
+	statusRunning = "running"
+	statusQueued  = "queued"
+)
+
+// enqueueTurn 把一轮放进会话队列：队列空且这个会话没人在跑就立刻开跑
+// （status=running），否则排队（status=queued + 位次）。
+//
+// 不能阻塞等待——等下去的话手机端提问会像以前那样"一直思考中"，既不知道在
+// 等什么也等不到结果（docs/MULTI-DEVICE-SYNC.md §2.3 缺陷 1）。
+func (m *Manager) enqueueTurn(ctx context.Context, id string, t *queuedTurn) (string, int, error) {
+	m.mu.Lock()
+	q := m.queues[id]
+	if q == nil {
+		q = &turnQueue{}
+		m.queues[id] = q
+	}
+	if q.len() >= queueMax {
+		m.mu.Unlock()
+		return "", 0, fmt.Errorf("排队太长了（最多 %d 条），先等前面的跑完", queueMax)
+	}
+	position := q.push(t)
+	busy := m.threadBusyLocked(id)
+	start := !busy && !m.dispatching[id]
+	if start {
+		m.dispatching[id] = true
+	}
+	m.mu.Unlock()
+	if start {
+		// 没人跑：提问先广播（另一端得看到"手机端刚问了什么"），执行器立刻
+		// 取走队首——就是它。广播同步做，提交响应里的 seq 才是这一条的真实
+		// 序号（前端拿它当订阅游标）。
+		t.announced = true
+		m.publish(acpSession(id), eventbus.TypeUserMessage, t.id, t.origin, map[string]any{
+			"text": t.text, "images": len(t.imgs),
+		})
+		go m.dispatchTurn(id)
+		return statusRunning, position, nil
+	}
+	// 排队中：广播给两端——各自把这条标成「排队中 · 第 N 位」。
+	m.publish(acpSession(id), eventbus.TypeTurnQueued, t.id, t.origin, map[string]any{
+		"position": position, "text": t.text, "images": len(t.imgs),
+	})
+	return statusQueued, position, nil
+}
+
+// dispatchTurn 是这条会话的队列执行者：串行取队首，一轮跑完再跑下一条。
+// 队列空了就退出（不留常驻 goroutine）；下次有请求再起一个。
+//
+// 与 Send 共用同一把会话锁：同一 thread 同时只有一轮在跑（C3）。排队项的
+// turnId 是入队时定的，跑的时候还是它——前端按它指认气泡、停止与撤队。
+func (m *Manager) dispatchTurn(id string) {
+	for {
+		m.mu.Lock()
+		q := m.queues[id]
+		if q == nil {
+			delete(m.dispatching, id)
+			m.mu.Unlock()
+			return
+		}
+		t := q.peek()
+		if t == nil {
+			delete(m.dispatching, id)
+			m.mu.Unlock()
+			return
+		}
+		// 队首超时：丢掉（超过十分钟还没轮到，不该突然开跑）。
+		if time.Since(t.enqueuedAt) > queueTTL {
+			q.pop()
+			m.mu.Unlock()
+			m.publish(acpSession(id), eventbus.TypeTurnCanceled, t.id, t.origin, map[string]any{
+				"reason": "等太久了，已取消",
+			})
+			continue
+		}
+		// 队列暂停：停在队首前等继续（执行器退出，恢复时再起）。
+		if q.isPaused() {
+			delete(m.dispatching, id)
+			m.mu.Unlock()
+			return
+		}
+		q.pop()
+		m.mu.Unlock()
+
+		// 跑这一轮。先拿会话锁：Send（阻塞式那条路）可能正占着。
+		mu := m.threadLock(id)
+		mu.Lock()
+		// 提问本身先广播——另一端得看到"手机端刚问了什么"，否则那边只会莫名
+		// 其妙多出一段回答（契约 §2.4 的 user.message）。立即开跑的那一条在
+		// 提交时就广播过了，这里不重复。
+		if !t.announced {
+			m.publish(acpSession(id), eventbus.TypeUserMessage, t.id, t.origin, map[string]any{
+				"text": t.text, "images": len(t.imgs),
+			})
+		}
+		rctx := t.ctx
+		if rctx == nil {
+			rctx = context.Background()
+		}
+		if _, err := m.sendTurn(rctx, id, t.id, t.text, t.imgs, TurnHooks{}, t.origin); err != nil {
 			log.Printf("[智能体] thread %s 这一轮失败: %v", id, err)
 		}
-	}()
-	return SubmitResult{TurnID: turnID, Status: "running", Seq: seq, Session: session}, nil
+		mu.Unlock()
+	}
+}
+
+// kickQueue 看看这条会话还有没有排队项要跑：有、没人跑、队列没暂停，就起
+// 执行器。每一轮收尾时都调它——否则「跑完时队列正好暂停着」这种情况，队列
+// 会一直停在原地没人接手。
+func (m *Manager) kickQueue(id string) {
+	m.mu.Lock()
+	q := m.queues[id]
+	if q == nil || q.len() == 0 || q.isPaused() ||
+		m.threadBusyLocked(id) || m.dispatching[id] {
+		m.mu.Unlock()
+		return
+	}
+	m.dispatching[id] = true
+	m.mu.Unlock()
+	go m.dispatchTurn(id)
+}
+
+// threadBusyLocked 判断这个会话此刻有没有轮次在跑（调用方须持有 m.mu）。
+func (m *Manager) threadBusyLocked(id string) bool {
+	lv := m.live[id]
+	return lv != nil && lv.turnID != ""
+}
+
+// QueueSnapshot 是队列快照的对外形状。
+type QueueSnapshot struct {
+	// Items 是排队中的问题（位次从 1 起，与入队时的位次一致）。
+	Items []queuedTurnView `json:"items"`
+	// Paused 为真表示队列被暂停：执行器停在队首前。
+	Paused bool `json:"paused"`
+}
+
+// QueueSnapshot 返回这条会话的服务端队列快照（排队项 + 暂停状态）。
+// 两端拿到的是同一份——排队状态是服务端的，不是某一端的本地内存。
+func (m *Manager) QueueSnapshot(id string) QueueSnapshot {
+	m.mu.Lock()
+	q := m.queues[id]
+	m.mu.Unlock()
+	if q == nil {
+		return QueueSnapshot{Items: []queuedTurnView{}}
+	}
+	return QueueSnapshot{Items: q.snapshot(), Paused: q.isPaused()}
+}
+
+// CancelQueued 撤掉一个还没开跑的排队项。撤不掉（已经开跑或不在队列里）
+// 就如实报错，不假装成功。
+func (m *Manager) CancelQueued(id, turnID string) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return errors.New("缺少 turnId：撤队要指明撤哪一条")
+	}
+	m.mu.Lock()
+	q := m.queues[id]
+	m.mu.Unlock()
+	if q == nil {
+		return errors.New("这条会话没有排队中的问题")
+	}
+	t := q.remove(turnID)
+	if t == nil {
+		return errors.New("这条已经开跑了，撤不掉了")
+	}
+	m.publish(acpSession(id), eventbus.TypeTurnCanceled, t.id, t.origin, map[string]any{
+		"reason": "已撤掉",
+	})
+	return nil
+}
+
+// SetQueuePaused 暂停/继续这条会话的队列（暂停时执行器停在队首前）。
+func (m *Manager) SetQueuePaused(id string, paused bool) error {
+	m.mu.Lock()
+	q := m.queues[id]
+	if q == nil {
+		q = &turnQueue{}
+		m.queues[id] = q
+	}
+	q.setPaused(paused)
+	m.mu.Unlock()
+	m.publish(acpSession(id), eventbus.TypeTurnQueue, "", eventbus.Origin{}, map[string]any{
+		"paused": paused,
+	})
+	if !paused {
+		// 继续：队列里有东西且没人跑的话，把执行器叫起来。
+		m.kickQueue(id)
+	}
+	return nil
 }
 
 // sendTurn 是 Send 的实现：轮次 id 与发起端身份由调用方给。
 //
 // **调用方须持有该会话的串行锁**（m.threadLock）：同一 thread 同时只有一轮
-// 在跑是既有语义（C3），锁由调用方拿（Send 阻塞拿，SubmitTurn 试拿）。
-// 放在调用方是因为 SubmitTurn 要用 TryLock 判忙——拿不到锁时它根本不该
-// 走进这一轮。
+// 在跑是既有语义（C3），锁由调用方拿——Send 阻塞拿，队列执行器（dispatchTurn）
+// 同样阻塞拿。放在调用方是为了让两条路共用同一把锁：排队的那一轮真正开跑时
+// 要等 Send 那一轮跑完。
 //
 // turnID 必须由调用方定：提交式接口在提交时就把 id 发给前端了，执行时
 // 用的必须还是同一个 id（停止按它精确指认，见 EVENTS-API.md §2.2）。
@@ -2709,6 +2897,10 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		current.UpdatedAt = time.Now()
 	}
 	m.mu.Unlock()
+	// 这一轮腾手了：队列里还有排队的项就把它叫起来（暂停中的队列除外）。
+	// 不叫的话，排队项会一直躺在队列里没人跑——比如上一轮跑完时队列正好
+	// 处于暂停状态，恢复后得有人接手。
+	m.kickQueue(id)
 
 	result := TurnResult{
 		Ms:      elapsed.Milliseconds(),

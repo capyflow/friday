@@ -171,8 +171,8 @@ function stateOf(id) {
       ctx: null,        // { used, size }；null = 该 agent 未上报
       session: null,    // { cwd, dirs, extra, known, additionalDirectories } —— 目录生效情况
       draft: '', pending: [], // 输入草稿与待发的图片也按会话分开
-      queue: [],        // 回答进行中排队的消息：{ text, shots:[{id,url}] }，本轮跑完依次发出
-      queuePaused: false, // 暂停后本轮结束也不会继续放队列上路
+      queue: [],        // 服务端队列快照：{ turnId, text, position, images, imageIds }——两端同一份
+      queuePaused: false, // 队列是否暂停（服务端状态，两端同步）
       typing: null,     // 「输入中」占位气泡：从提交一直挂到这一轮回第一个字
 
     }
@@ -185,7 +185,7 @@ function dropState(id) {  // 会话没了，事件流也要收掉——留着连
   if (!st) return
   // 缓冲里的对象 URL 用完即释放（含排着没发的图片）
   for (const p of st.pending) URL.revokeObjectURL(p.url)
-  for (const q of st.queue) for (const s of q.shots) URL.revokeObjectURL(s.url)
+  // 队列在服务端，图片由服务端暂存：这里没有要释放的对象 URL。
   delete states[id]
 }
 
@@ -735,6 +735,8 @@ async function loadThreadMessages(tid) {
       }
     }
     syncCtx(tid, r.thread.contextUsed, r.thread.contextSize, r.thread.turnUsage)
+    // 队列也在服务端：打开会话时拉一份快照（排队项与暂停状态），两端同一份。
+    loadQueue(tid)
     return r.seq || 0 // 投影覆盖到的事件序号：重订时按它续
   } catch (e) {
     // 重拉失败不打断对话：事件流仍会继续推，缺口那几条用户可能看不到，
@@ -1218,9 +1220,11 @@ watch(() => store.acpOpenThread, id => {
 })
 
 /* ---------- 发送与排队 ----------
-   回答进行中照样能继续输入：这条消息进该会话自己的队列，本轮跑完按顺序依次发出。
-   ACP 要求同一 session 的 prompt 串行（C3），所以队列一次只放一条上路——前一轮
-   finally 之后再取下一条，不是并发打两轮，而是"排队等轮到它"。 */
+   回答进行中照样能继续输入：这条消息提交给服务端，它排进**服务端队列**，本轮跑完
+   按顺序依次发出。排队放在服务端是为了两端同步——手机端排的队，桌面端看得见同一
+   份位次，也能把它撤掉。ACP 要求同一 session 的 prompt 串行（C3），所以队列一次
+   只放一条上路——前一轮 finally 之后再取下一条，不是并发打两轮，而是"排队等轮到
+   它"。 */
 async function send() {
   if (!enabled.value) { toast('智能体功能未开启（设置 → 智能体）', true); return }
   const text = input.value.trim()
@@ -1228,62 +1232,102 @@ async function send() {
   if (!currentId.value) { toast('先新建一个工作区并在里面建会话', true); return }
   const owner = currentId.value
   const st = stateOf(owner)
-  if (st.phase === 'streaming') { enqueue(st, text); return }
+  // 正忙着也照样提交：服务端把它排进队列（两端同一份位次），不用本端重发。
   await startTurn(owner, text, takePending(st))
 }
 
 function queueState(id) { return states[id] || null }
-function queueToFront(id, i) {
-  const st = queueState(id)
-  if (!st || i <= 0 || i >= st.queue.length) return
-  st.queue.unshift(...st.queue.splice(i, 1))
-}
-// 取回编辑：文本并回草稿（不覆盖已经敲了的内容），图片退回待发预览
-function editQueueItem(id, i) {
-  const st = queueState(id)
-  if (!st || !st.queue[i]) return
-  const [item] = st.queue.splice(i, 1)
-  input.value = input.value.trim() ? input.value + '\n' + item.text : item.text
-  st.pending.push(...item.shots)
-}
-function dropQueueItem(id, i) {
-  const st = queueState(id)
-  if (!st || !st.queue[i]) return
-  const [item] = st.queue.splice(i, 1)
-  for (const s of item.shots) URL.revokeObjectURL(s.url)
-}
-function clearQueue(id) {
-  const st = queueState(id)
-  if (!st) return
-  for (const q of st.queue.splice(0)) for (const s of q.shots) URL.revokeObjectURL(s.url)
-}
-function toggleQueuePause(id) {
-  const st = queueState(id)
-  if (!st) return
-  st.queuePaused = !st.queuePaused
-  toast(st.queuePaused ? '队列已暂停：本轮跑完先停在这里' : '队列已继续发送')
-  if (!st.queuePaused) pumpQueue(id)
+
+// queueUpsert 把「又排进一条」写进本端的队列视图。队列在服务端，这里只是把
+// 广播来的那一条并进来（位次用服务端给的）。
+function queueUpsert(tid, ev) {
+  const st = states[tid]
+  if (!st || !ev || !ev.turnId) return
+  const item = {
+    turnId: ev.turnId, text: ev.text || '',
+    position: ev.position || (st.queue.length + 1),
+    images: ev.images || 0, imageIds: [],
+  }
+  const i = st.queue.findIndex(q => q.turnId === ev.turnId)
+  if (i >= 0) st.queue.splice(i, 1, item)
+  else st.queue.push(item)
 }
 
-// 把待发图片从输入区交给这一轮（或这条队列项）；对象 URL 由接收方负责释放
+// queueRemove 把一条移出队列视图（它开跑了，或被撤了）。位次顺延。
+function queueRemove(tid, turnId) {
+  const st = states[tid]
+  if (!st || !turnId) return
+  const i = st.queue.findIndex(q => q.turnId === turnId)
+  if (i < 0) return
+  st.queue.splice(i, 1)
+  st.queue.forEach((q, k) => { q.position = k + 1 })
+}
+
+// loadQueue 拉这条会话的服务端队列快照（排队项与暂停状态）。两端拿到的是同一份
+// ——队列在服务端，不在某一端的内存里。
+async function loadQueue(id) {
+  const st = stateOf(id)
+  if (!st) return
+  try {
+    const r = await api('GET', `/api/acp/threads/${id}/queue`)
+    st.queue = (r.items || []).map(it => ({
+      turnId: it.turnId, text: it.text || '',
+      position: it.position || 0, images: it.images || 0, imageIds: it.imageIds || [],
+    }))
+    st.queuePaused = !!r.paused
+  } catch (e) { /* 拉不到就按空队列显示：排队只是提示，不该挡住对话 */ }
+}
+
+// cancelQueueItem 撤掉一条排队项：撤的是服务端队列里的那一条，两端同时生效。
+async function cancelQueueItem(id, turnId) {
+  try {
+    await api('POST', `/api/acp/threads/${id}/queue/cancel`, { turnId })
+    const st = queueState(id)
+    if (st) st.queue = st.queue.filter(q => q.turnId !== turnId)
+  } catch (e) { toast('撤不掉：' + e.message, true) }
+}
+
+// clearQueue 清空队列：服务端一次撤一条，这里逐条撤。
+async function clearQueue(id) {
+  const st = queueState(id)
+  if (!st) return
+  for (const q of [...st.queue]) {
+    try { await api('POST', `/api/acp/threads/${id}/queue/cancel`, { turnId: q.turnId }) } catch (e) { /* 已开跑的那条撤不掉，跳过 */ }
+  }
+  st.queue = []
+}
+
+// editQueueItem 取回编辑：先把服务端队列里的这条撤掉，再把文本与图片放回输入区
+// （不覆盖已经敲了的内容）。撤与放回是一套动作——服务端那条不撤，等下会重复跑。
+async function editQueueItem(id, i) {
+  const st = queueState(id)
+  if (!st || !st.queue[i]) return
+  const item = st.queue[i]
+  try {
+    await api('POST', `/api/acp/threads/${id}/queue/cancel`, { turnId: item.turnId })
+  } catch (e) { toast('这条已经开跑了，取不回：' + e.message, true); return }
+  st.queue.splice(i, 1)
+  input.value = input.value.trim() ? input.value + '\n' + item.text : item.text
+  for (const iid of item.imageIds || []) {
+    st.pending.push({ id: iid, url: '/api/upload/' + iid })
+  }
+}
+
+// toggleQueuePause 暂停/继续队列：服务端状态，两端同步。
+async function toggleQueuePause(id) {
+  const st = queueState(id)
+  if (!st) return
+  const paused = !st.queuePaused
+  try {
+    await api('POST', `/api/acp/threads/${id}/queue/pause`, { paused })
+    st.queuePaused = paused
+    toast(paused ? '队列已暂停：本轮跑完先停在这里' : '队列已继续发送')
+  } catch (e) { toast('改不了队列状态：' + e.message, true) }
+}
+
+// 把待发图片从输入区交给这一轮；对象 URL 由接收方负责释放
 function takePending(st) {
   return st.pending.splice(0).map(p => ({ id: p.id, url: p.url }))
-}
-
-function enqueue(st, text) {
-  st.queue.push({ text, shots: takePending(st) })
-  input.value = ''
-  toast(st.queuePaused
-    ? `已排入队列（共 ${st.queue.length} 条，队列当前是暂停的）`
-    : `已排入队列（共 ${st.queue.length} 条，本轮跑完依次发出）`)
-}
-
-// 本轮了结后接着放队列的下一条上路（暂停或已删会话就不放）
-function pumpQueue(owner) {
-  const st = states[owner]
-  if (!st || st.phase !== 'idle' || st.queuePaused || !st.queue.length) return
-  const item = st.queue.shift()
-  startTurn(owner, item.text, item.shots)
 }
 
 // scrollAfterRender 渲染后滚到底：只在看的就是这个会话时才滚
@@ -1359,9 +1403,9 @@ function threadEventCtx(tid) {
     },
     onEnd: (bot, ev2) => {
       if (staleEnd(st, ev2)) {
-        // 订阅从投影序号续起时，上一轮的收尾帧会再重放一次。它不能给刚由
-        // pumpQueue 放出去的新一轮归位：那会把 phase 打回 idle，随后的投影覆盖
-        // 就把「刚发出的排队提问」冲掉（用户看到气泡没打印出来）。只刷列表。
+        // 订阅从投影序号续起时，上一轮的收尾帧会再重放一次。它不能把刚由服务端
+        // 放出去的新一轮归位：那会把 phase 打回 idle，随后的投影覆盖就把「刚
+        // 排上队的问题」冲掉（用户看到气泡没打印出来）。只刷列表。
         refreshThreadList(tid)
         return
       }
@@ -1369,9 +1413,7 @@ function threadEventCtx(tid) {
       st.runningTurnId = ''
       st.turnId = ''
       if (ev2 && ev2.turn) turnTotals.set(tid, ev2.turn)
-      // 本轮了结：把队列里下一条放出去。不调的话排队消息永远卡住，
-      // 只能手动去点「暂停/继续发送队列」。
-      pumpQueue(tid)
+      // 队列在服务端：下一条由服务端自己放出去，本端不用管。
       refreshThreadList(tid)
       // 后台会话的订阅只为等这一轮收尾：收到了就退掉，连接位还回去。
       if (tid !== currentId.value) unsubscribeThread(tid)
@@ -1409,6 +1451,11 @@ function threadEventCtx(tid) {
 function onThreadEvent(tid, ev) {
   const st = states[tid]
   if (!st) return
+  // 队列变化：排队在服务端，两端看到的是同一份（排队项增删、暂停状态）。
+  if (ev && ev.type === 'turn.queued') queueUpsert(tid, ev)
+  else if (ev && ev.type === 'turn.canceled') queueRemove(tid, ev.turnId)
+  else if (ev && ev.type === 'turn.start') queueRemove(tid, ev.turnId)
+  else if (ev && ev.type === 'turn.queue') st.queuePaused = !!ev.paused
   // 有内容落地就撤掉占位气泡；turn.start 只是「agent 接活了」，这之后才是
   // 等首字的空窗，占位还得留着。
   if (ev && ['delta', 'thinking', 'step', 'plan', 'paused', 'turn.end', 'turn.error', 'turn.canceled'].includes(ev.type)) {
@@ -1495,16 +1542,17 @@ async function startTurn(owner, text, shots) {
     const r = (data && data.body) || {}
     submitted = true
     st.turnId = r.turnId || ''
+    // 气泡带上 turnId：事件流按它归属（排队中的那条靠它挂上「排队中」标记）。
+    userMsg.turnId = r.turnId || ''
     if (r.status === 'queued') {
-      // 会话忙（另一端正在生成）：这一轮没有真的进 agent，让它在本地队列里
-      // 等这一轮结束后重发（后端只回 202，不排队，见 handleAcpChat 注释）。
+      // 会话正忙着：这一轮排进了**服务端**队列（两端同一份位次）。不用重发——
+      // 服务端会按顺序自己把它跑掉；本端把气泡标成「排队中 · 第 N 位」。
       st.phase = 'idle'
       st.turnId = ''
       dropTyping(st)
-      st.queue.unshift({ text, shots })
-      const ui = st.messages.indexOf(userMsg)
-      if (ui >= 0) st.messages.splice(ui, 1) // 重发时由 startTurn 重建气泡，别留两份
-      toast('这一轮正在跑，你的问题已排到队首（本轮结束自动发出）')
+      userMsg.queued = true
+      userMsg.position = r.position || 1
+      toast('这一轮正在跑，你的问题已排到队列第 ' + (r.position || 1) + ' 位')
     }
   } catch (e) {
     if (e.name !== 'AbortError') toast('发送失败：' + e.message, true)
@@ -1943,7 +1991,7 @@ function previewImages(urls, at = 0) {
                     {{ m.text }}
                     <span v-if="m.imgCount && !(m.images && m.images.length)" class="meta"> 📷 ×{{ m.imgCount }}</span>
                   </div>
-                  <div v-if="m.queued" class="queued-chip">排队中</div>
+                  <div v-if="m.queued" class="queued-chip">排队中 · 第 {{ m.position || 1 }} 位</div>
                   <div v-if="m.canceled" class="queued-chip">已取消</div>
                   <div class="msg-acts">
                     <CopyMessageButton :text="m.text" :kind="m.role === 'err' ? 'error' : 'question'" />
@@ -1973,14 +2021,12 @@ function previewImages(urls, at = 0) {
                   <button class="ib-btn sm" aria-label="清空队列" @click="clearQueue(currentId)">清空</button>
                 </div>
                 <ul class="qlist">
-                  <li v-for="(q, i) in cur.queue" :key="i" class="qrow">
+                  <li v-for="(q, i) in cur.queue" :key="q.turnId" class="qrow">
                     <span class="qidx" aria-hidden="true">{{ i + 1 }}</span>
                     <span class="qtext" :title="q.text">{{ q.text || '（只发图片）' }}</span>
-                    <span v-if="q.shots.length" class="qimg">图 {{ q.shots.length }}</span>
-                    <button class="ib-btn sm" :aria-label="'把这条提到队首'" :disabled="i === 0"
-                            title="提到队首" @click="queueToFront(currentId, i)">↑</button>
-                    <button class="ib-btn sm" :aria-label="'取回这条编辑'" @click="editQueueItem(currentId, i)">编辑</button>
-                    <button class="ib-btn sm" :aria-label="'撤掉这条'" @click="dropQueueItem(currentId, i)">×</button>
+                    <span v-if="q.images" class="qimg">图 {{ q.images }}</span>
+                    <button class="ib-btn sm" :aria-label="'取回这条编辑'" @click="editQueueItem(currentId, i)">取回</button>
+                    <button class="ib-btn sm" :aria-label="'撤掉这条'" @click="cancelQueueItem(currentId, q.turnId)">×</button>
                   </li>
                 </ul>
               </div>

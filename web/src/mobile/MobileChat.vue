@@ -46,10 +46,13 @@ let loadGen = 0
 let unsub = null            // 事件订阅句柄
 const sinceSeq = ref(0)     // 投影覆盖到的事件序号：订阅从它之后开始（见 load）
 let myTurnId = ''           // 本端最近一次提交的 turnId：停止时按它精确操作
-// 本地待发队列：提交时另一端正在跑，后端只回 queued（这一轮没进 agent）。
-// 这里存着，等当前这一轮收尾后自动重发——否则那句提问会永远停在界面上，
-// 既没有回答也没有任何"还在等"的说明。
-const queue = reactive([])
+// 本端有没有排着队的问题：提交时另一端正在跑，后端把它排进**服务端队列**
+// （主会话与智能体线程都是），回 202 + status=queued + 位次。
+//
+// 这里只记一个布尔（状态徽章用），不自己存队列、更不重发：服务端会按顺序把
+// 排队的项跑掉。旧实现在本端存队列、收尾后再 POST 一次——主会话上服务端已经
+// 排过队了，同一句提问会被跑两遍。
+const queued = ref(false)
 const device = deviceLabel() // 设备标签：另一端看到消息时标「来自手机端」
 
 const canSend = () => !streaming.value && (input.value.trim() || attachments.value.length)
@@ -64,7 +67,7 @@ const cards = computed(() => approvalsFor(props.kind === 'main' ? 'main' : 'thre
 // 「失败/已停止」正是他要的信息，不需要再"确认一次"才显示。
 const localStatus = computed(() => statusOf({
   thread: props.kind === 'thread' ? (props.thread || {}) : {},
-  live: { streaming: streaming.value, queued: queue.length > 0 },
+  live: { streaming: streaming.value, queued: queued.value },
   // 用轮询到的实时审批数，不用列表快照里的 pendingApprovals（那要等下一次刷新）
   approvals: cards.value.length,
 }))
@@ -205,7 +208,7 @@ function eventCtx() {
     makeUser: (text, images) => reactive({ role: 'user', text, images: images || [] }),
     // 另一端发起的轮次（重放或实时事件）：本端没提交过，靠 turn.start 把「正在回答」
     // 补上——否则输入框照常可发、也没有停止按钮。
-    onStart: () => { streaming.value = true },
+    onStart: () => { streaming.value = true; queued.value = false },
     onDelta: (bot, delta) => {
       if (bot) bot.rate = feedRate(bot, delta)
       if (typing.value) typing.value = ''
@@ -225,17 +228,19 @@ function eventCtx() {
     },
     onEnd: (bot, ev2) => {
       // 订阅从投影序号续起时，上一轮的收尾帧会被重放：它既不能给刚起的一轮
-      // 归位，也不能提前放队列（那一轮其实还在跑）。只认本端记着的当前轮。
+      // 归位，也不能把队列状态提前清掉（那一轮其实还在跑）。只认本端记着的
+      // 当前轮。
       const ended = (ev2 && ev2.turnId) || ''
       if (ended && myTurnId && ended !== myTurnId) return
       streaming.value = false
       typing.value = ''
+      queued.value = false
       scrollBottom()
-      pumpQueue()
     },
     onError: (text, bot) => {
       streaming.value = false
       typing.value = ''
+      queued.value = false
       if (bot) {
         bot.streaming = false
         if (!bot.text) bot.text = text
@@ -244,7 +249,6 @@ function eventCtx() {
         messages.value.push({ role: 'err', text })
       }
       scrollBottom()
-      pumpQueue()
     },
     onStatus: text => { typing.value = text || '' },
     onRemoteUser: () => scrollBottom(),
@@ -329,20 +333,6 @@ async function send() {
   await stream({ message: text, attachments: atts }, null)
 }
 
-// pumpQueue 本轮收尾后把排队的下一条放出去（一次只放一条：后端按会话串行）。
-// 与桌面端 pumpQueue 同一语义；触发点是收尾事件，不是定时器。
-function pumpQueue() {
-  if (streaming.value || !queue.length) return
-  const it = queue.shift()
-  messages.value.push({
-    role: 'user', text: it.text,
-    images: it.atts.map(attachURL),
-    imgCount: it.atts.length,
-  })
-  scrollBottom()
-  stream({ message: it.text, attachments: it.atts }, null)
-}
-
 async function resume() {  if (!paused.value) return
   paused.value = null
   // 续跑接在被暂停的那条回答上，不另起新块——partial 已经在屏上了。
@@ -388,14 +378,18 @@ async function stream(body, reuseBot, urlOverride) {
     const r = (data && data.body) || {}
     myTurnId = r.turnId || ''
     if (r.status === 'queued') {
-      // 会话忙（另一端正在生成）：这一轮没有真的进 agent。撤回乐观气泡，
-      // 排进本地队列，本轮收尾后自动重发（与桌面端同一套语义）。
+      // 会话正忙着：这一轮排进了**服务端队列**（主会话与智能体线程都是）。
+      // 不用重发——服务端按顺序自己把它跑掉；本端把气泡标成「排队中 · 第 N 位」。
       streaming.value = false
       typing.value = ''
+      queued.value = true
       const last = messages.value[messages.value.length - 1]
-      if (last && last.role === 'user' && last.text === body.message) messages.value.pop()
-      if (body.message) queue.push({ text: body.message, atts: body.attachments || [] })
-      toast('小五正在回答（来自另一端），这条已排队，本轮结束自动发出')
+      if (last && last.role === 'user' && last.text === body.message) {
+        last.turnId = r.turnId || ''
+        last.queued = true
+        last.position = r.position || 1
+      }
+      toast('小五正在回答（来自另一端），这条已排到队列第 ' + (r.position || 1) + ' 位')
     }
   } catch (e) {
     if (controller.signal.aborted) return

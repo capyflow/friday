@@ -68,6 +68,22 @@ export function applyEvent(ev, ctx) {
   const type = ev.type
 
   if (type === 'user.message') {
+    // 同一条已经有气泡了（自己发的乐观气泡，或排队时建的那条）：转正，不新建。
+    // 排队中的那条真开跑时走的就是这条路——把「排队中」标记撤掉，位次归零。
+    // 少了这一步，另一端会看到两条气泡（一条永远挂着「排队中」，一条重复的提问）。
+    const byTurn = ev.turnId
+      ? ctx.messages.find(m => m.role === 'user' && m.turnId === ev.turnId)
+      : null
+    if (byTurn) {
+      byTurn.queued = false
+      byTurn.position = 0
+      if (!byTurn.remote && ev.clientId && ev.clientId !== ctx.mine) {
+        byTurn.remote = true
+        byTurn.device = ev.device || byTurn.device || ''
+        if (ctx.onRemoteUser) ctx.onRemoteUser(byTurn)
+      }
+      return
+    }
     // 自己发的消息已经有乐观气泡了，广播来的同一条不再显示一遍。
     if (ev.clientId && ev.clientId === ctx.mine) return
     // 投影里已经带着这一轮的提问（服务端把在途提问补进了视图）时不再添一条，

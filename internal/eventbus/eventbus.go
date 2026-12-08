@@ -48,6 +48,9 @@ const (
 	TypeTurnError = "turn.error"
 	// TypeTurnCanceled 是排队中的那一轮被取消。
 	TypeTurnCanceled = "turn.canceled"
+	// TypeTurnQueue 是队列状态变化（暂停/继续）。排队项本身用 turn.queued /
+	// turn.canceled / turn.start 表达，这一帧只带队列的开关状态。
+	TypeTurnQueue = "turn.queue"
 	// TypeStatus 是给用户的说明性状态（如「正在等另一端的问题跑完」）。
 	// 它不携带内容增量，只是让人知道当前在等什么。
 	TypeStatus = "status"
