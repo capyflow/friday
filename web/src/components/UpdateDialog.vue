@@ -4,6 +4,7 @@
 // 拉起替换脚本并退出应用，脚本负责备份/替换/失败回滚/重新打开。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api.js'
+import { renderMD } from '../md.js'
 import { openExternal } from '../open-url.js'
 import { store } from '../store.js'
 import { hasNative } from '../tauri.js'
@@ -14,8 +15,11 @@ const installing = ref(false)
 const state = ref(null)
 const error = ref('')
 const desktop = ref(hasNative())
+// 本机版本：/api/status 不联网，先拿到就先显示，不等更新检查回来。
+const currentVersion = ref('')
 let unlisten = null
 let poll = null
+let reqSeq = 0
 
 function fmtBytes(n) {
   if (!n) return '0 MB'
@@ -24,6 +28,8 @@ function fmtBytes(n) {
 }
 
 const sizeText = computed(() => fmtBytes(state.value?.asset?.size))
+// 更新公告按 Markdown 渲染（发布说明本来就是 markdown 写的）。
+const notesHtml = computed(() => (state.value?.notes ? renderMD(state.value.notes) : ''))
 const downloading = computed(() => state.value?.download?.state === 'downloading')
 const ready = computed(() => state.value?.download?.state === 'ready')
 const pct = computed(() => {
@@ -56,6 +62,13 @@ function syncPoll() {
   else stopPoll()
 }
 
+async function loadCurrent() {
+  try {
+    const s = await api('GET', '/api/status')
+    if (s?.version) currentVersion.value = s.version
+  } catch { /* 拿不到就保持上次的值/占位符 */ }
+}
+
 async function check() {
   open.value = true
   if (!store.loggedIn) {
@@ -63,20 +76,37 @@ async function check() {
     error.value = '请先登录后再检查更新'
     return
   }
+  const seq = ++reqSeq
   busy.value = true
   error.value = ''
+  // 本机版本不联网就能拿到：先显示出来，别让用户对着「—」等网络检查。
+  if (!currentVersion.value) loadCurrent()
+  // 第一段：内核清单缓存（命中 6h 缓存时立刻返回，不发网络请求）。
+  // 上次的「已是最新/有新版本」结论先落地，网络刷新回来再覆盖。
   try {
-    state.value = await api('GET', '/api/update?refresh=1')
-    if (state.value?.error && state.value?.available == null && !state.value?.latest) {
-      error.value = state.value.error
+    const cached = await api('GET', '/api/update?cached=1')
+    if (seq === reqSeq && cached?.latest) {
+      state.value = cached
+      syncPoll()
+    }
+  } catch { /* 没缓存就等第二段的结果 */ }
+  // 第二段：真正联网刷新。旧请求晚归不能覆盖新请求的结果。
+  try {
+    const fresh = await api('GET', '/api/update?refresh=1')
+    if (seq !== reqSeq) return
+    state.value = fresh
+    if (fresh?.error && fresh?.available == null && !fresh?.latest) {
+      error.value = fresh.error
     }
     syncPoll()
   } catch (e) {
-    state.value = null
+    if (seq !== reqSeq) return
+    // 有上次结果就留着（下面会显示错误说明），没有才清空。
+    if (!state.value?.latest) state.value = null
     error.value = e.message || String(e)
     stopPoll()
   } finally {
-    busy.value = false
+    if (seq === reqSeq) busy.value = false
   }
 }
 
@@ -152,46 +182,46 @@ onBeforeUnmount(() => {
       <div class="update-head">
         <div>
           <h3 id="updateTitle">检查更新</h3>
-          <p class="meta">当前版本 {{ state?.current || '—' }}</p>
+          <p class="meta">当前版本 {{ state?.current || currentVersion || '—' }}</p>
         </div>
         <button class="set-close" type="button" aria-label="关闭" @click="close">✕</button>
       </div>
 
       <div class="update-body">
         <p v-if="busy" class="meta">正在检查更新…</p>
-        <template v-else>
-          <p v-if="error" class="up-err">{{ error }}</p>
-          <template v-else-if="state">
-            <p v-if="state.dev" class="meta">当前是开发版，不参与版本比较。</p>
-            <p v-else-if="state.error && !state.stale" class="up-err">{{ state.error }}</p>
-            <template v-else>
-              <p v-if="state.available === true">
-                发现新版本 <b>v{{ state.latest }}</b>
-                <span v-if="sizeText" class="meta">（{{ sizeText }}）</span>
-              </p>
-              <p v-else-if="state.available === false">已是最新版本 <b>{{ state.current }}</b></p>
-              <p v-else-if="state.latest">最新版本 <b>v{{ state.latest }}</b>，当前版本无法比较。</p>
-              <p v-if="state.error" class="up-err">{{ state.error }}</p>
-              <p v-if="state.stale" class="meta">网络检查失败，以上是上次缓存的结果。</p>
 
-              <div v-if="state.available === true" class="up-progress">
-                <template v-if="installing">
-                  <p class="meta">正在退出并安装，应用会自动重新打开…</p>
-                </template>
-                <template v-else-if="downloading">
-                  <div class="up-bar" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
-                    <i :style="{ width: pct + '%' }"></i>
-                  </div>
-                  <p class="meta">正在下载 {{ receivedText }} / {{ totalText }}（{{ pct }}%）</p>
-                </template>
-                <template v-else-if="ready">
-                  <p class="meta">更新包已下载并校验（{{ sizeText }}），重启后自动替换。</p>
-                </template>
-              </div>
-            </template>
-            <pre v-if="state.notes && state.available !== false" class="up-notes">{{ state.notes }}</pre>
+        <template v-if="state">
+          <p v-if="state.dev" class="meta">当前是开发版，不参与版本比较。</p>
+          <p v-else-if="state.error && !state.stale" class="up-err">{{ state.error }}</p>
+          <template v-else>
+            <p v-if="state.available === true">
+              发现新版本 <b>v{{ state.latest }}</b>
+              <span v-if="sizeText" class="meta">（{{ sizeText }}）</span>
+            </p>
+            <p v-else-if="state.available === false">已是最新版本 <b>{{ state.current }}</b></p>
+            <p v-else-if="state.latest">最新版本 <b>v{{ state.latest }}</b>，当前版本无法比较。</p>
+            <p v-if="state.error" class="up-err">{{ state.error }}</p>
+            <p v-if="state.stale" class="meta">网络检查失败，以上是上次缓存的结果。</p>
+
+            <div v-if="state.available === true" class="up-progress">
+              <template v-if="installing">
+                <p class="meta">正在退出并安装，应用会自动重新打开…</p>
+              </template>
+              <template v-else-if="downloading">
+                <div class="up-bar" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
+                  <i :style="{ width: pct + '%' }"></i>
+                </div>
+                <p class="meta">正在下载 {{ receivedText }} / {{ totalText }}（{{ pct }}%）</p>
+              </template>
+              <template v-else-if="ready">
+                <p class="meta">更新包已下载并校验（{{ sizeText }}），重启后自动替换。</p>
+              </template>
+            </div>
           </template>
+          <div v-if="notesHtml && state.available !== false" class="up-notes" v-html="notesHtml"></div>
         </template>
+
+        <p v-if="error" class="up-err">{{ error }}</p>
       </div>
 
       <div class="update-actions">

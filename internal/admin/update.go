@@ -11,16 +11,18 @@ import (
 // handleUpdate 检查更新（GET /api/update）。
 //
 // platform=android 时按手机资产选包；其余情况按内核运行平台。version 是客户端
-// 自报版本（手机壳），空则用内核版本——桌面端不传。刷新参数 refresh=1 绕过 6h 缓存。
+// 自报版本（手机壳），空则用内核版本——桌面端不传。刷新参数 refresh=1 绕过 6h
+// 缓存；cached=1 只读内存缓存、不发网络请求（界面先秒开上次结果）。
 func (s *Server) handleUpdate(ctx *vhttp.Context) error {
 	if s.update == nil {
 		return ctx.JsonResponse(vhttp.Codes.Success, update.State{Error: "更新服务未启用"})
 	}
 	q := ctx.GinContext()
 	st := s.update.Check(ctx.Context(), update.CheckOptions{
-		Platform: strings.TrimSpace(q.Query("platform")),
-		Version:  strings.TrimSpace(q.Query("version")),
-		Refresh:  q.Query("refresh") == "1",
+		Platform:  strings.TrimSpace(q.Query("platform")),
+		Version:   strings.TrimSpace(q.Query("version")),
+		Refresh:   q.Query("refresh") == "1",
+		CacheOnly: q.Query("cached") == "1",
 	})
 	return ctx.JsonResponse(vhttp.Codes.Success, st)
 }

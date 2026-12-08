@@ -197,6 +197,33 @@ func TestCheckAvailable(t *testing.T) {
 	_ = st
 }
 
+func TestCheckCacheOnly(t *testing.T) {
+	payload := []byte("pkg")
+	p := &fakeProvider{m: manifestFor("0.7.8", platformKey(""), payload)}
+	e := testEngine(t, "0.7.7", p)
+
+	// 还没有缓存：不发请求，只回报当前版本（界面继续显示「正在检查」）。
+	st := e.Check(context.Background(), CheckOptions{CacheOnly: true})
+	if p.fetches() != 0 {
+		t.Fatalf("只读缓存不应取清单（fetches=%d）", p.fetches())
+	}
+	if st.Current != "0.7.7" || st.Latest != "" || st.Available != nil {
+		t.Fatalf("无缓存时应只回报当前版本: %+v", st)
+	}
+
+	// 正常检查一次后，缓存应能立刻给出同样结果。
+	if st := e.Check(context.Background(), CheckOptions{}); st.Available == nil || !*st.Available {
+		t.Fatalf("首次检查失败: %+v", st)
+	}
+	st = e.Check(context.Background(), CheckOptions{CacheOnly: true})
+	if p.fetches() != 1 {
+		t.Fatalf("只读缓存不应再取清单（fetches=%d）", p.fetches())
+	}
+	if st.Latest != "0.7.8" || st.Available == nil || !*st.Available || st.Asset == nil {
+		t.Fatalf("缓存应给出与检查一致的结果: %+v", st)
+	}
+}
+
 func TestCheckNoUpdate(t *testing.T) {
 	p := &fakeProvider{m: manifestFor("0.7.7", platformKey(""), []byte("x"))}
 	e := testEngine(t, "0.7.8", p)

@@ -96,10 +96,15 @@ type State struct {
 
 // CheckOptions 是检查更新的参数。Platform 只决定选哪个资产（android / 其它）；
 // Version 是客户端自报版本（手机壳），空则用内核版本。
+//
+// CacheOnly 只读内存里的清单快照，不发网络请求：界面可以先秒开上次结果，
+// 同时另发一个 Refresh 请求拿最新值。没有缓存时返回空 State（只有 Current），
+// 界面据此保持「正在检查」。
 type CheckOptions struct {
-	Platform string
-	Version  string
-	Refresh  bool
+	Platform  string
+	Version   string
+	Refresh   bool
+	CacheOnly bool
 }
 
 // Options 是 Engine 的构造参数。
@@ -197,10 +202,23 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 		return st
 	}
 
-	m, checkedAt, stale, err := e.loadManifest(ctx, o.Refresh)
-	if m == nil {
-		st.Error = err.Error()
-		return st
+	var m *Manifest
+	var checkedAt time.Time
+	var stale bool
+	var err error
+	if o.CacheOnly {
+		m, checkedAt = e.cachedManifest()
+		if m == nil {
+			// 还没缓存过：返回只有 Current 的 State，界面继续显示「正在检查」，
+			// 等随后的 Refresh 请求带结果回来。
+			return st
+		}
+	} else {
+		m, checkedAt, stale, err = e.loadManifest(ctx, o.Refresh)
+		if m == nil {
+			st.Error = err.Error()
+			return st
+		}
 	}
 	st.Latest = m.Version
 	st.Notes = m.Notes
@@ -424,6 +442,17 @@ func (d *download) snapshot() DownloadState {
 		st.Path = d.path
 	}
 	return st
+}
+
+// cachedManifest 返回内存里的清单快照，不发起网络请求。缓存只活在本进程里，
+// 重启后的第一次检查仍然走网络。
+func (e *Engine) cachedManifest() (*Manifest, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cache == nil {
+		return nil, time.Time{}
+	}
+	return e.cache, e.checkedAt
 }
 
 // loadManifest 取清单：TTL 内直接用缓存；网络失败但有缓存则返回缓存并标 stale。

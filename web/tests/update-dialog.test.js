@@ -140,4 +140,64 @@ describe('检查更新弹窗', () => {
     expect(api).not.toHaveBeenCalled()
     expect(w.text()).toContain('请先登录')
   })
+
+  it('网络检查未返回前先显示本机版本', async () => {
+    nativeEnv()
+    let release
+    api.mockImplementation(async (method, url) => {
+      if (url === '/api/status') return { version: '0.7.8' }
+      if (url === '/api/update?cached=1') return { current: '0.7.8', download: { state: 'idle' } }
+      if (url === '/api/update?refresh=1') {
+        return new Promise(resolve => { release = () => resolve(updateState()) })
+      }
+      return {}
+    })
+    const w = mount(UpdateDialog)
+    await flushPromises()
+    window.__listen() // 检查还挂在网络上，先不 await
+    await flushPromises()
+
+    expect(w.text()).toContain('当前版本 0.7.8')
+    expect(w.text()).toContain('正在检查更新')
+
+    release()
+    await flushPromises()
+    expect(w.text()).toContain('发现新版本')
+  })
+
+  it('先展示内核缓存的上次结果，再等联网刷新', async () => {
+    nativeEnv()
+    let release
+    api.mockImplementation(async (method, url) => {
+      if (url === '/api/status') return { version: '0.7.8' }
+      if (url === '/api/update?cached=1') return updateState()
+      if (url === '/api/update?refresh=1') {
+        return new Promise(resolve => {
+          release = () => resolve(updateState({ latest: '0.8.0' }))
+        })
+      }
+      return {}
+    })
+    const w = mount(UpdateDialog)
+    await flushPromises()
+    window.__listen()
+    await flushPromises()
+
+    expect(w.text()).toContain('v0.7.9') // 缓存结果已经渲染，不用等网络
+
+    release()
+    await flushPromises()
+    expect(w.text()).toContain('v0.8.0')
+  })
+
+  it('更新公告按 Markdown 渲染', async () => {
+    nativeEnv()
+    api.mockResolvedValue(updateState({ notes: '## 更新内容\n\n- 修复 **登录** 问题' }))
+    const w = await openDialog()
+
+    const notes = w.find('.up-notes')
+    expect(notes.find('h2').text()).toBe('更新内容')
+    expect(notes.find('li strong').text()).toBe('登录')
+    expect(notes.text()).not.toContain('##')
+  })
 })

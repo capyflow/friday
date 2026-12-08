@@ -1151,10 +1151,36 @@ html[data-theme="dark"] .update-dialog {
 .update-body p:last-child { margin-bottom: 0; }
 .update-body b { color: var(--fg); font-weight: 650; }
 .update-body .up-err { color: var(--danger); }
+/* 更新公告：发布说明是 Markdown（标题/列表/链接/代码），按正文排版渲染。 */
 .up-notes { margin: 12px 0 0; padding: 12px; max-height: 240px; overflow-y: auto;
-  white-space: pre-wrap; word-break: break-word;
-  font-family: inherit; font-size: 12.5px; line-height: 1.7; color: var(--muted-fg);
+  word-break: break-word;
+  font-size: 12.5px; line-height: 1.7; color: var(--muted-fg);
   background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 10px; }
+.up-notes > :first-child { margin-top: 0; }
+.up-notes > :last-child { margin-bottom: 0; }
+.up-notes p { margin: 0 0 8px; font-size: inherit; line-height: inherit; color: inherit; }
+.up-notes h1, .up-notes h2, .up-notes h3,
+.up-notes h4, .up-notes h5, .up-notes h6 { margin: 12px 0 6px; font-weight: 650;
+  color: var(--fg); line-height: 1.4; }
+.up-notes h1 { font-size: 15px; }
+.up-notes h2 { font-size: 14px; }
+.up-notes h3, .up-notes h4, .up-notes h5, .up-notes h6 { font-size: 13px; }
+.up-notes ul, .up-notes ol { margin: 4px 0 8px; padding-left: 20px; }
+.up-notes li { margin: 2px 0; }
+.up-notes li > p { margin: 0; }
+.up-notes blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 3px solid var(--border);
+  color: var(--fg-2); }
+.up-notes a { color: var(--accent); text-decoration: none; }
+.up-notes a:hover { text-decoration: underline; }
+.up-notes code { padding: 1px 5px; border-radius: 5px; background: rgba(24,24,27,.06);
+  font-size: 12px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.up-notes pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+  background: #18181B; color: #E6E6EA; }
+.up-notes pre code { padding: 0; background: none; color: inherit; }
+.up-notes img { max-width: 100%; height: auto; border-radius: 8px; }
+.up-notes table { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
+.up-notes th, .up-notes td { border: 1px solid var(--border); padding: 4px 8px; }
+.up-notes hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
 .up-progress { margin-top: 12px; }
 .up-bar { height: 6px; border-radius: 999px; overflow: hidden; background: var(--bg-muted); }
 .up-bar i { display: block; height: 100%; background: var(--accent, #2563EB);
