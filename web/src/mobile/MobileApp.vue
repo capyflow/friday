@@ -18,6 +18,7 @@ import MobileScan from './MobileScan.vue'
 import MobileServerField from './MobileServerField.vue'
 import MobileAbout from './MobileAbout.vue'
 import MobileUpdate from './MobileUpdate.vue'
+import MobileDesktopUpdate from './MobileDesktopUpdate.vue'
 import { addrToOrigin, parseScan } from './server.js'
 import { connectTo, currentOrigin } from './native.js'
 import { watchKeyboard } from './keyboard.js'
@@ -35,6 +36,7 @@ const offline = ref(false) // 上次探测是否失败（失败时离线卡片�
 const menuOpen = ref(false) // 头部「⋯」菜单（检查更新 / 关于与更新 / 退出登录）
 const aboutOpen = ref(false) // 「关于与更新」弹层
 const updateOpen = ref(false) // 「检查更新」弹层（对齐桌面端的应用菜单项）
+const desktopUpdateOpen = ref(false) // 「更新桌面端」弹层（手机远程更新电脑上的 Friday）
 const retrying = ref(false) // 正在自动重连（服务器还没就绪）
 
 // 当前服务器的 host:port —— 地址输入框的初值。
@@ -238,6 +240,8 @@ watch(tab, v => {
             <!-- 检查更新单独一项：对齐桌面端应用菜单里的「检查更新…」，不用先
                  打开「关于与更新」再找。远程更新 APP 走的就是这一条路。 -->
             <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; updateOpen = true">检查更新</button>
+            <!-- 更新电脑上的 Friday：手机是遥控器，人在外面也能把家里的电脑更新掉 -->
+            <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; desktopUpdateOpen = true">更新桌面端</button>
             <button class="m-menu-item" type="button" role="menuitem" @click="menuOpen = false; aboutOpen = true">关于与更新</button>
             <button class="m-menu-item" type="button" role="menuitem" @click="logout">退出登录</button>
           </div>
@@ -303,6 +307,9 @@ watch(tab, v => {
 
     <!-- 检查更新（头部 ⋯ 菜单进入；装完壳会自动重启并重新连接） -->
     <MobileUpdate v-if="updateOpen" @close="updateOpen = false" />
+
+    <!-- 更新桌面端（手机远程更新电脑上的 Friday） -->
+    <MobileDesktopUpdate v-if="desktopUpdateOpen" @close="desktopUpdateOpen = false" />
 
     <!-- 轻提示与弹窗（与桌面同一套 store） -->
     <div id="m-toast" :class="{ show: toastState.show, err: toastState.err }" role="status" aria-live="polite">{{ toastState.text }}</div>

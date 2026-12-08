@@ -75,6 +75,10 @@ type DownloadState struct {
 	Total    int64  `json:"total"`
 	Path     string `json:"path,omitempty"`
 	Error    string `json:"error,omitempty"`
+	// Remote 为真表示这次下载是**远程**发起的：手机端在别的设备上让这台电脑
+	// 更新桌面端。下载完内核不自己装（内核装不了 macOS 的 .app），而是等桌面
+	// 壳看到这个标记去替换重启（见 web/src/remote-update.js）。
+	Remote bool `json:"remote,omitempty"`
 }
 
 // State 是 GET /api/update 的响应。Available 为 nil 表示无法判断
@@ -144,6 +148,8 @@ type download struct {
 	err      string
 	cancel   context.CancelFunc
 	done     chan struct{} // runDownload 收尾时关闭：换包重下前等它清理完半成品
+	// remote 标记这次下载是远程请求的（手机端让电脑更新桌面端）。
+	remote bool
 }
 
 // New 构造更新引擎。Source 非法不会让启动失败：错误留给 Check 以状态形式返回，
@@ -263,6 +269,20 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 // StartDownload 开始下载当前系统对应的安装包。重复调用在下载中或已完成时
 // 只返回快照，不会开第二个任务。
 func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {
+	return e.startDownload(ctx, false)
+}
+
+// StartRemoteDownload 与 StartDownload 同一个下载任务，但标记为「远程请求」。
+//
+// 远程请求指手机端在别的设备上让这台电脑更新桌面端：内核只负责把安装包下到
+// 本机并校验，替换 .app 得桌面壳做（要退出应用、挂载 dmg、替换、重开）。所以
+// 下载状态里带上 remote 标记，桌面壳看到「就绪 + 远程」就自己替换重启
+// （见 web/src/remote-update.js）。
+func (e *Engine) StartRemoteDownload(ctx context.Context) (DownloadState, error) {
+	return e.startDownload(ctx, true)
+}
+
+func (e *Engine) startDownload(ctx context.Context, remote bool) (DownloadState, error) {
 	if e.sourceErr != nil {
 		return DownloadState{State: DownloadIdle}, e.sourceErr
 	}
@@ -280,6 +300,11 @@ func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {
 	if e.dl != nil {
 		same := e.dl.version == m.Version && strings.EqualFold(e.dl.asset.SHA256, a.SHA256)
 		if (e.dl.state == DownloadDownloading || e.dl.state == DownloadReady) && same {
+			// 远程请求打在已经在跑的任务上：把标记升上去——桌面端要知道这次
+			// 下载完了要自己替换重启。
+			if remote {
+				e.dl.remote = true
+			}
 			st := e.dl.snapshot()
 			e.dlMu.Unlock()
 			return st, nil
@@ -312,6 +337,7 @@ func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {
 		path:    filepath.Join(dir, filepath.Base(a.Name)),
 		cancel:  cancel,
 		done:    make(chan struct{}),
+		remote:  remote,
 	}
 	e.dl = d
 	st := d.snapshot()
@@ -437,6 +463,7 @@ func (d *download) snapshot() DownloadState {
 		Received: d.received.Load(),
 		Total:    d.total,
 		Error:    d.err,
+		Remote:   d.remote,
 	}
 	if d.state == DownloadReady {
 		st.Path = d.path

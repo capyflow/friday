@@ -21,6 +21,7 @@ import { startNotifications, stopNotifications } from './notifications.js'
 import { desktopInvoke, openExternal } from './open-url.js'
 import { activity } from './activity.js'
 import { nativeInvoke } from './tauri.js'
+import { startRemoteUpdateWatch, stopRemoteUpdateWatch } from './remote-update.js'
 
 // 运行状态 / 调用轨迹 / 记忆收进设置弹窗（运行观测、数据与系统），侧栏只留日常高频页。
 // modes 标出这一页在哪种使用模式下出现：「聊天」只在生活模式——工作模式里跟小五干活
@@ -67,6 +68,14 @@ const userPopOpen = ref(false)
 const userInitial = ref('U')
 watch(() => store.username, v => { userInitial.value = (v || 'U').charAt(0).toUpperCase() }, { immediate: true })
 const host = ref(location.host)
+
+// 远程更新桌面端：手机端在别的设备上点了「远程更新桌面端」，内核把安装包下到
+// 本机并标记为远程；这边常驻盯着，就绪就自己替换重启——不用人在电脑前点。
+// 登录后才开始（更新接口要鉴权），登出就停。
+watch(() => store.loggedIn, ok => {
+  if (ok) startRemoteUpdateWatch()
+  else stopRemoteUpdateWatch()
+}, { immediate: true })
 
 /* 工作区页懒挂载、挂载后常驻（v-show）：首次进入才拉配置/建会话；之后切到
    别的导航也不卸载，进行中的 SSE、滚动位置与选中的会话都保留。

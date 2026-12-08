@@ -321,6 +321,42 @@ func TestDownloadSucceeds(t *testing.T) {
 	}
 }
 
+// TestRemoteDownloadMarksRemote 远程下载（手机端让这台电脑更新桌面端）在下载状态
+// 上带 remote 标记：桌面壳据此自己替换重启（见 web/src/remote-update.js）。
+// 普通下载不带这个标记——本机下的包仍由人在界面上点「重启并更新」。
+func TestRemoteDownloadMarksRemote(t *testing.T) {
+	payload := []byte("dmg-bytes")
+	p := &fakeProvider{m: manifestFor("0.7.8", platformKey(""), payload), body: payload}
+	e := testEngine(t, "0.7.7", p)
+
+	// 本机下载：没有 remote 标记。
+	if _, err := e.StartDownload(context.Background()); err != nil {
+		t.Fatalf("开始下载: %v", err)
+	}
+	st := waitDownload(t, e, DownloadReady)
+	if st.Remote {
+		t.Fatalf("本机下载不该带 remote 标记: %+v", st)
+	}
+
+	// 远程请求打在同一个任务上：标记升上去（桌面端才知道下载完要自己装）。
+	if _, err := e.StartRemoteDownload(context.Background()); err != nil {
+		t.Fatalf("远程下载: %v", err)
+	}
+	st = waitDownload(t, e, DownloadReady)
+	if !st.Remote {
+		t.Fatalf("远程下载应带 remote 标记: %+v", st)
+	}
+
+	// 远程请求不该重新下载（同一个任务，只是标记升级）。
+	before := p.downloads()
+	if _, err := e.StartRemoteDownload(context.Background()); err != nil {
+		t.Fatalf("重复远程下载: %v", err)
+	}
+	if p.downloads() != before {
+		t.Fatalf("远程请求不该重新下载")
+	}
+}
+
 func TestCheckResetsStaleReadyDownload(t *testing.T) {
 	payload := []byte("v1-content")
 	p := &fakeProvider{m: manifestFor("0.7.9", platformKey(""), payload), body: payload}

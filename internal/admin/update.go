@@ -29,6 +29,10 @@ func (s *Server) handleUpdate(ctx *vhttp.Context) error {
 
 // handleUpdateDownload 下载当前系统对应的安装包（POST /api/update/download）。
 // 只负责下到数据目录并校验；安装由桌面壳/安卓壳自己做。
+//
+// remote=1 表示这是**远程请求**（手机端在别的设备上让这台电脑更新桌面端）：
+// 下载状态里带上 remote 标记，桌面壳看到「就绪 + 远程」就自己替换重启
+// （见 web/src/remote-update.js），不用人在电脑前点。
 func (s *Server) handleUpdateDownload(ctx *vhttp.Context) error {
 	if s.update == nil {
 		return ctx.JsonResponse(vhttp.Codes.Success, update.DownloadState{
@@ -36,7 +40,13 @@ func (s *Server) handleUpdateDownload(ctx *vhttp.Context) error {
 			Error: "更新服务未启用",
 		})
 	}
-	st, err := s.update.StartDownload(ctx.Context())
+	var st update.DownloadState
+	var err error
+	if ctx.GinContext().Query("remote") == "1" {
+		st, err = s.update.StartRemoteDownload(ctx.Context())
+	} else {
+		st, err = s.update.StartDownload(ctx.Context())
+	}
 	if err != nil {
 		st.State = update.DownloadError
 		st.Error = err.Error()
