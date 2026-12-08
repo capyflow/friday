@@ -727,6 +727,15 @@ func (s *Server) handleAcpThreadGitBranches(ctx *vhttp.Context) error {
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"branches": branches})
 }
 
+// handleAcpThreadGitWorktrees 列出 worktree：GET /api/acp/threads/:id/git/worktrees。
+func (s *Server) handleAcpThreadGitWorktrees(ctx *vhttp.Context) error {
+	worktrees, err := s.acp.GitWorktrees(ctx.GinContext().Param("id"))
+	if err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"worktrees": worktrees})
+}
+
 // handleAcpThreadGitOps 读 Git 写操作记录：GET /api/acp/threads/:id/git/ops。
 func (s *Server) handleAcpThreadGitOps(ctx *vhttp.Context) error {
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
@@ -735,16 +744,19 @@ func (s *Server) handleAcpThreadGitOps(ctx *vhttp.Context) error {
 }
 
 // handleAcpThreadGitOpStart 提交一次 Git 写操作：POST /api/acp/threads/:id/git/ops。
-// body {"op":"checkout","arg":"main"}。命令先进审批队列，批准后才执行。
+// body {"op":"checkout","arg":"main"}，复合操作还会带 params（如新增 worktree 的
+// 目录名与分支名）。命令先进审批队列，批准后才执行。
 func (s *Server) handleAcpThreadGitOpStart(ctx *vhttp.Context) error {
 	var req struct {
-		Op  string `json:"op"`
-		Arg string `json:"arg"`
+		Op     string            `json:"op"`
+		Arg    string            `json:"arg"`
+		Params map[string]string `json:"params"`
 	}
 	if err := ctx.UnmarshalBody(&req); err != nil {
 		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": `请求体须为 {"op":"...","arg":"..."}`})
 	}
-	run, err := s.acp.StartGitOp(ctx.GinContext().Param("id"), acp.GitOpRequest{Op: req.Op, Arg: req.Arg})
+	run, err := s.acp.StartGitOp(ctx.GinContext().Param("id"),
+		acp.GitOpRequest{Op: req.Op, Arg: req.Arg, Params: req.Params})
 	if err != nil {
 		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
 	}
