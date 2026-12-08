@@ -1188,9 +1188,76 @@ func (m *Manager) routeEvent(ps *procState, ev acp.SessionNotification) {
 	}
 	// 向**全部**接收器扇出：多端旁观同一轮时，每端都要看到同样的增量
 	// （单值接收器的时代只有发起端看得到，docs/MULTI-DEVICE-SYNC.md §3.4）。
-	for _, sink := range lv.takeSinks() {
+	sinks := lv.takeSinks()
+	if len(sinks) == 0 {
+		// 轮已收尾（接收器在轮末清空）：minimax-code 0.8.4 的 usage_update 在
+		// prompt 返回后才由 session.finish 异步补发，轮末落盘已经发生——把迟到
+		// 的水位并进投影并落盘，否则上下文占用与成本永远缺这一块（老版本在轮内
+		// 上报，不受影响）。只认 usage_update，其余迟到事件丢弃（时间线已收尾）。
+		if u := ev.Update.UsageUpdate; u != nil && u.Size > 0 {
+			m.mu.Lock()
+			if th := m.threads[thID]; th != nil {
+				th.ContextUsed = u.Used
+				th.ContextSize = u.Size
+				if u.Cost != nil {
+					th.ContextCost = u.Cost.Amount
+				}
+				if serr := m.saveLocked(); serr != nil {
+					log.Printf("[智能体] 迟到水位落盘失败: %v", serr)
+				}
+			}
+			m.mu.Unlock()
+		}
+		return
+	}
+	for _, sink := range sinks {
 		sink.handle(ev)
 	}
+}
+
+// contextLimitFor 从模型元数据里找上下文窗口大小。ACP 没有标准字段（SessionModelInfo
+// 只有 id/name/description/_meta），实测 minimax-code 0.8.4 把它放在
+// models.availableModels[]._meta["minimax-code/model"].contextLimit（按模型区分）。
+// 按常见键名递归查找，找不到返回 0（调用方据此不显示水位，不猜）。
+func contextLimitFor(ms *acp.SessionModelState) int {
+	if ms == nil {
+		return 0
+	}
+	for _, mm := range ms.AvailableModels {
+		if mm.Id != ms.CurrentModelId {
+			continue
+		}
+		if n := contextLimitFromMeta(mm.Meta); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// contextLimitFromMeta 递归找元数据里的窗口键（各家命名不同，数值可能是 float64）。
+func contextLimitFromMeta(meta map[string]any) int {
+	for _, key := range []string{"contextLimit", "contextWindow", "contextWindowTokens"} {
+		if v, ok := meta[key]; ok {
+			switch n := v.(type) {
+			case float64:
+				if n > 0 {
+					return int(n)
+				}
+			case int:
+				if n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	for _, v := range meta {
+		if child, ok := v.(map[string]any); ok {
+			if n := contextLimitFromMeta(child); n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 // settleTurn 是轮次收尾的"结界"：让事件泵暂停，把已经入队、还没分发的本轮事件
@@ -2613,7 +2680,18 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		// 投影此刻覆盖到的事件序号（轮末收尾事件 turn.end 在落盘之后才广播，不算
 		// 在内）。与落盘放在同一把锁里：读投影的人拿到的「内容 + 序号」必然配套。
 		m.projSeqs[id] = m.seqs[acpSession(id)]
-		if used, size, cost, _ := sink.context(); size > 0 {
+		// 上下文水位：优先用 agent 的 usage_update（轮内上报，最准）；没有就用
+		// 本轮标准用量与模型元数据里的窗口兜底——minimax-code 0.8.4 实测只回
+		// PromptResponse.Usage、usage_update 要等 session.finish 之后才补发，
+		// 只靠前者的话水位整块缺席（前端「上下文占用」永远不显示）。
+		used, size, cost, _ := sink.context()
+		if size == 0 {
+			if limit := contextLimitFor(lv.getModelState()); limit > 0 {
+				size = limit
+				used = int(result.In + result.CacheRead + result.Out)
+			}
+		}
+		if size > 0 {
 			current.ContextUsed = used
 			current.ContextSize = size
 			current.ContextCost = cost

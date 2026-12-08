@@ -26,6 +26,15 @@ package acp
 //	claude         0.16.1                  ❌ 响应里没有 usage（源码亦无）
 //	opencode       opencode acp            ❌ 该版本 acp 是 HTTP 服务，不是 stdio 协议端
 //	gemini         gemini --experimental-acp 未验证（需要登录态）
+//
+// 复测记录（2026-12-08，minimax-code 0.8.4 **行为反转**，用 cmd/acp-probe 实测）：
+//   - prompt.usage ✅（inputTokens/outputTokens/cachedReadTokens，round-trip 一份报文即见）；
+//   - usage_update 不再在轮内发：它在 session.finish 之后异步补发（包源码里的
+//     Lh()），轮末清空接收器时会丢——manager.go 的 routeEvent 现在对「无接收器
+//     时的迟到 usage_update」直接并入投影；
+//   - 上下文窗口改放 models.availableModels[]._meta["minimax-code/model"].contextLimit
+//     （M4=400000，M3.1-Flash=512000），manager.go 的 contextLimitFor 从 meta 里读，
+//     与轮末标准 usage 一起兜底上下文水位（usage_update 不来时水位也不缺席）。
 type usageCaps struct {
 	// meta 为真时，从 usage_update._meta.usage 里累加真实用量（非标准扩展）。
 	meta bool

@@ -4027,3 +4027,62 @@ func TestCapabilitiesServesFromCacheWhileTurnRunning(t *testing.T) {
 		t.Fatalf("Send 失败: %v", err)
 	}
 }
+
+// minimax-code 0.8.4 的 usage_update 在 prompt 返回后才异步补发（session.finish
+// 触发）：轮末清空接收器后到达的水位必须并进投影，否则上下文占用与成本永远缺。
+func TestLateUsageUpdateMergedIntoProjection(t *testing.T) {
+	f := &fakeAgent{promptScript: func(fc *fakeConn, sid string) string {
+		// 先正常结束这一轮，稍后再像 0.8.4 那样补一条 usage_update
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			fc.w.notify("session/update", update(sid, "usage_update",
+				map[string]any{"used": 23417, "size": 512000}))
+		}()
+		return "end_turn"
+	}}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	if _, err := m.Send(context.Background(), th.ID, "打个招呼", nil, TurnHooks{}); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	// 迟到事件在轮末之后才到：等它落地再读投影
+	waitFor(t, 3*time.Second, "迟到水位并入投影", func() bool {
+		got, ok := m.Get(th.ID)
+		return ok && got.ContextUsed == 23417 && got.ContextSize == 512000
+	})
+}
+
+// agent 完全不报 usage_update（0.8.4 轮内行为）：用本轮标准 usage 与模型元数据
+// 里的 contextLimit 兜底，上下文水位不缺席（前端「上下文占用」据此渲染）。
+func TestContextLevelFallsBackToModelLimit(t *testing.T) {
+	f := &fakeAgent{
+		models: map[string]any{
+			"currentModelId": "minimax/MiniMax-M3.1-Flash",
+			"availableModels": []map[string]any{{
+				"modelId": "minimax/MiniMax-M3.1-Flash", "name": "M3.1-Flash",
+				"_meta": map[string]any{"minimax-code/model": map[string]any{
+					"contextLimit": 512000,
+				}},
+			}},
+		},
+		promptScript: defaultScript, // 只回标准 usage，不发 usage_update
+	}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	if _, err := m.Send(context.Background(), th.ID, "打个招呼", nil, TurnHooks{}); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	got, ok := m.Get(th.ID)
+	if !ok {
+		t.Fatal("thread 丢失")
+	}
+	if got.ContextSize != 512000 {
+		t.Fatalf("窗口应回退到模型元数据 contextLimit=512000，实际 %d", got.ContextSize)
+	}
+	// 本轮标准 usage：fakeAgent 固定 inputTokens=10 / outputTokens=5（无 cache）
+	if got.ContextUsed != 15 {
+		t.Fatalf("占用应回退为本轮 in+cache+out=15，实际 %d", got.ContextUsed)
+	}
+}
