@@ -120,9 +120,11 @@ type Thread struct {
 	ContextUsed int     `json:"contextUsed,omitempty"`
 	ContextSize int     `json:"contextSize,omitempty"`
 	ContextCost float64 `json:"contextCost,omitempty"`
-	// ContextEstimated 为真时 ContextUsed 是 Friday 的估算值（按缓存命中摊分，
-	// 见 sendTurn 轮末落盘处），不是 agent 自报——前端标注「≈ 估算」。
-	ContextEstimated bool `json:"contextEstimated,omitempty"`
+	// TurnUsage 是最近一轮的 token 用量（agent 自报的 PromptResponse.usage）。
+	// 与 ContextUsed 是两件事：它说「这一轮花了多少」，ContextUsed 说「上下文
+	// 窗口现在占了多少」。ACP 把两者拆成 usage_update 与 PromptResponse.usage
+	// 两条通道，前端也分两栏显示，不混成一句话。
+	TurnUsage *TurnUsage `json:"turnUsage,omitempty"`
 	// CapChoices 记用户手动选过的能力值（capID → value：模型/思考强度/审批模式等）。
 	// agent 侧不一定把这些存进会话（重开后常回默认），所以 Friday 记一份"意图"，
 	// 每次（重）建立会话后按它重放一遍；见 reapplyChoices。
@@ -222,6 +224,20 @@ type TurnResult struct {
 	// Blocks 是这一轮的时间线留档（思考/工具调用/正文），轮末写进投影，
 	// 重启后按它还原过程行——只留正文的话回放出来是「纯结果」。
 	Blocks []Block
+}
+
+// TurnUsage 是一轮的 token 用量（agent 自报）。
+//
+// In 是「未命中缓存的输入」：ACP 的 usage.inputTokens 不含缓存命中部分
+// （minimax-code、claude-agent-acp 都是这个口径；ACP 的 End-Turn Token Usage
+// RFD 仍是 Draft，语义未标准化，各家映射 lossy）。总输入 = In + CacheRead +
+// CacheWrite，那才是这一轮真正送进模型的量——但它是「这一轮」的累计，不是
+// 「窗口里现在有多少」，两者别混。
+type TurnUsage struct {
+	In         int `json:"in"`
+	Out        int `json:"out"`
+	CacheRead  int `json:"cacheRead,omitempty"`
+	CacheWrite int `json:"cacheWrite,omitempty"`
 }
 
 // live 是一个 thread 当前的会话与运行态。进程按「agent + 主目录」共享（procState）：
@@ -1482,6 +1498,7 @@ func (m *Manager) ensureLive(ctx context.Context, th *Thread, agentCfg config.Ac
 	if degraded {
 		// 会话是重开的新会话：旧上下文已丢，旧水位不再适用（等 agent 下次自报）
 		th.ContextUsed, th.ContextSize, th.ContextCost = 0, 0, 0
+		th.TurnUsage = nil
 	}
 	if serr := m.saveLocked(); serr != nil {
 		log.Printf("[智能体] 投影落盘失败: %v", serr)
@@ -2761,36 +2778,33 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		// 投影此刻覆盖到的事件序号（轮末收尾事件 turn.end 在落盘之后才广播，不算
 		// 在内）。与落盘放在同一把锁里：读投影的人拿到的「内容 + 序号」必然配套。
 		m.projSeqs[id] = m.seqs[acpSession(id)]
-		// 上下文水位：优先 agent 自报（usage_update，used ≤ size 才可信）。
-		// 没有可信自报时按「缓存命中摊分」估算：0.8.4 的标准 usage 是整轮内
-		// 多次模型调用的累计（cacheRead 一轮 1.2M、下一轮 720k，远超窗口），
-		// 而每步 prompt ≈ 当前上下文且几乎全部命中缓存，所以
-		//   上下文 ≈ cacheRead / 模型调用步数 + 本轮非缓存输入 + 输出
-		// 步数 ≈ 首次出现的工具调用数 + 1。用真实会话验证：三轮独立估算
-		// 153k / 68k / 85k，中间的下降对应 agent 的上下文压缩事件，自洽且
-		// 远小于窗口。估算值标 ContextEstimated，前端显示「≈」。窗口本身来自
-		// 模型元数据 contextLimit，可靠；推不出占用时只写窗口，不猜。
+		// 上下文占用：只认 agent 自报的 usage_update（ACP 的 M-5 通道）。
+		//
+		// Friday 不替 agent 推算占用，两条理由：
+		// ① ACP 官方的 Session Context Size and Cost RFD 明确否决了「客户端
+		//    自己算」——客户端不知道 agent 的 tokenizer、窗口大小与模型路由；
+		// ② 各家 agent 的 PromptResponse.Usage 是「这一轮花了多少」（整轮内
+		//    多次模型调用的累计：0.8.4 一轮 cacheRead 1.2M），不是「窗口里现在
+		//    有多少」，两者混起来会算出 242% 这种荒谬值（真实教训）。
+		// agent 不报就只写窗口，前端显示「占用未上报」——宁可缺一块，也不给错数。
 		used, size, cost, _ := sink.context()
 		if size == 0 {
 			size = contextLimitFor(lv.getModelState())
 		}
-		estimated := false
-		if size > 0 && (used <= 0 || used > size) {
-			if calls := sink.toolCallCount() + 1; calls > 0 {
-				est := int(result.CacheRead)/calls + int(result.In) + int(result.Out)
-				if est > 0 && est <= size {
-					used = est
-					estimated = true
-				}
+		if size > 0 {
+			current.ContextSize = size
+			if used > 0 && used <= size {
+				current.ContextUsed = used
 			}
 		}
-		if size > 0 && used > 0 && used <= size {
-			current.ContextUsed = used
-			current.ContextSize = size
+		if cost > 0 {
 			current.ContextCost = cost
-			current.ContextEstimated = estimated
-		} else if size > 0 {
-			current.ContextSize = size
+		}
+		// 最近一轮的用量：与窗口占用分开放（ACP 的两条通道）。这一轮没报用量
+		// （取消/失败最常见）就保留上一轮的，不清空。
+		if result.In > 0 || result.Out > 0 {
+			current.TurnUsage = &TurnUsage{In: int(result.In), Out: int(result.Out),
+				CacheRead: int(result.CacheRead), CacheWrite: int(result.CacheWrite)}
 		}
 		if serr := m.saveLocked(); serr != nil {
 			log.Printf("[智能体] 投影落盘失败: %v", serr)
@@ -2814,6 +2828,9 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		usage.Record(usage.Call{
 			Model: "acp:" + th.Agent, Session: "acp:" + id, Origin: "agent",
 			In: result.In, Out: result.Out,
+			// 缓存读写一起记：In 是「未命中缓存的输入」，总输入 = In + 缓存读写，
+			// 漏了缓存这一段，账本里的输入会低于 agent 真正送进模型的量。
+			CacheRead: result.CacheRead, CacheWrite: result.CacheWrite,
 		})
 	}
 

@@ -296,19 +296,39 @@ function capIcon(kind) { return CAP_ICON[kind] || CAP_ICON.other }
    就整块缺席（与主对话那个带压缩/清除的 chip 区分开）。 */
 const ctxOpen = ref(false)
 const ctxWrap = ref(null)
-// 水位两种形态：agent 报了合理的 used（≤ size）→ 百分比；只知窗口（minimax
-// 0.8.4 的 usage_update 是累计消耗语义，后端已把不合理值丢弃）→ 只显示窗口大小。
-// ctx.est 为真时 used 是 Friday 的估算值（缓存命中摊分），标注「≈」。
+// 水位两种形态：agent 报了合理的 used（≤ size）→ 百分比；只知窗口（agent
+// 没上报占用）→ 只显示窗口大小。占用永远是 agent 自报的数字，Friday 不估算
+// ——ACP 官方的 Session Context Size and Cost RFD 否决了「客户端自己算」。
 const ctxHasUsage = computed(() =>
-  !!ctx.value && ctx.value.used > 0 && ctx.value.used <= ctx.value.size)
-const ctxPct = computed(() => (ctx.value ? Math.round(ctx.value.used / ctx.value.size * 100) : 0))
+  !!ctx.value && ctx.value.size > 0 && ctx.value.used > 0 && ctx.value.used <= ctx.value.size)
+const ctxPct = computed(() => (ctx.value && ctx.value.size > 0 ? Math.round(ctx.value.used / ctx.value.size * 100) : 0))
 const ctxBarPct = computed(() => Math.min(ctxPct.value, 100)) // 超窗时进度条封顶，数字照实显示
 const ctxHot = computed(() => !!ctx.value && ctxPct.value >= 95)
+// 本轮送进模型的总量 = 未命中缓存的输入 + 缓存读 + 缓存写。它不是窗口占用：
+// 占用说「上下文里现在有多少」，这个说「这一轮花了多少」。
+const ctxTurnTotal = computed(() => {
+  const t = ctx.value && ctx.value.turn
+  if (!t) return 0
+  return (t.in || 0) + (t.cacheRead || 0) + (t.cacheWrite || 0)
+})
+// chip 上的短标签：有占用报百分比，有窗口报窗口大小，只有用量就报这一轮的量
+const ctxShort = computed(() => {
+  if (!ctx.value) return ''
+  if (ctxHasUsage.value) return ctxPct.value + '%'
+  if (ctx.value.size > 0) return fmtTokens(ctx.value.size)
+  return ctxTurnTotal.value > 0 ? fmtTokens(ctxTurnTotal.value) : '—'
+})
+const ctxTitle = computed(() => {
+  if (!ctx.value) return ''
+  if (ctxHasUsage.value) return '上下文占用 ' + ctxPct.value + '%（agent 自报），点击查看'
+  if (ctx.value.size > 0) return '上下文窗口 ' + fmtTokens(ctx.value.size) + ' tokens（agent 未上报占用），点击查看'
+  return 'agent 未上报上下文窗口与占用，点击查看'
+})
 // 水位归属该 thread：后台会话跑完一轮也能刷新自己的数字，不会串到正在显示的会话上
-function syncCtx(id, used, size) {
+function syncCtx(id, used, size, turn) {
   const st = stateOf(id)
   if (!st) return
-  st.ctx = size > 0 ? { used: used || 0, size } : null
+  st.ctx = (size > 0 || turn) ? { used: used || 0, size: size || 0, turn: turn || null } : null
   if (!st.ctx && id === currentId.value) ctxOpen.value = false
 }
 function toggleCtx() {
@@ -616,7 +636,7 @@ async function load() {
     // 刷新列表时顺带更新各会话的水位；正在跑的一轮以它 SSE 里 done 帧的数字为准，
     // 别拿上一轮的旧值盖掉实时进度。
     for (const t of threads.value) {
-      if (states[t.id] && states[t.id].phase !== 'streaming') syncCtx(t.id, t.contextUsed, t.contextSize)
+      if (states[t.id] && states[t.id].phase !== 'streaming') syncCtx(t.id, t.contextUsed, t.contextSize, t.turnUsage)
     }
     // 状态对账：本地认为还在生成、服务端说已经不在跑的会话（轮末收尾事件彻底
     // 丢了、内核重启把跑着的轮次吞了等），就地归位，免得「生成中」永远挂着、
@@ -714,7 +734,7 @@ async function loadThreadMessages(tid) {
         dropTyping(st)
       }
     }
-    syncCtx(tid, r.thread.contextUsed, r.thread.contextSize)
+    syncCtx(tid, r.thread.contextUsed, r.thread.contextSize, r.thread.turnUsage)
     return r.seq || 0 // 投影覆盖到的事件序号：重订时按它续
   } catch (e) {
     // 重拉失败不打断对话：事件流仍会继续推，缺口那几条用户可能看不到，
@@ -788,7 +808,7 @@ async function select(id) {
       // 投影覆盖到的事件序号：订阅从它之后开始（本机缓冲刚被投影盖过，
       // 投影之后的事件必须重放，所以这里不做「取较大值」）。
       if (r.seq) since = r.seq
-      syncCtx(id, r.thread.contextUsed, r.thread.contextSize)
+      syncCtx(id, r.thread.contextUsed, r.thread.contextSize, r.thread.turnUsage)
       if (r.session) st.session = r.session
     } catch (e) {
       dropState(id) // 半成品缓冲会让下次重试更难判断，删掉重来
@@ -1987,12 +2007,11 @@ function previewImages(urls, at = 0) {
               <!-- 上下文水位：agent 自报的窗口占用，常驻只读；没报占用时只显示窗口 -->
               <button v-if="ctx" class="ib-btn ctx-btn" :class="[ctxHot ? 'hot' : '', { active: ctxOpen }]"
                       aria-label="上下文使用情况" aria-haspopup="true"
-                      :title="ctxHasUsage ? '上下文占用 ' + ctxPct + '%（agent 自报），点击查看'
-                            : '上下文窗口 ' + fmtTokens(ctx.size) + ' tokens（agent 未上报占用），点击查看'"
+                      :title="ctxTitle"
                       @click.stop="toggleCtx">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 16 9 5 9-5"/><path d="m3 12 9 5 9-5"/></svg>
-                <span class="ctx-short">{{ ctxHasUsage ? ctxPct + '%' : fmtTokens(ctx.size) }}</span>
+                <span class="ctx-short">{{ ctxShort }}</span>
               </button>
               <!-- 会话能力 chips（统一清单，agent 报什么显示什么；不支持的自动缺席） -->
               <button v-if="capsLoading && !caps" class="ib-btn ctx-btn model-btn" disabled
@@ -2040,16 +2059,27 @@ function previewImages(urls, at = 0) {
                 <div class="ctx-fill" :style="{ width: ctxBarPct + '%' }"></div>
               </div>
               <p class="ctx-line pop-anim">
-                <b>{{ ctx.est ? '≈' : '' }}{{ ctxPct }}%</b>
-                <span class="meta">占用约 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens{{ ctx.est ? '（估算：按缓存命中摊分）' : '（agent 自报）' }}</span>
+                <b>{{ ctxPct }}%</b>
+                <span class="meta">占用 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens（agent 自报）</span>
+              </p>
+            </template>
+            <template v-else-if="ctx.size > 0">
+              <p class="ctx-line pop-anim">
+                <b>{{ fmtTokens(ctx.size) }}</b>
+                <span class="meta">上下文窗口 tokens；agent 未上报当前占用。占用只有 agent 自己知道（ACP 规定由 agent 上报），Friday 不替它推算。</span>
               </p>
             </template>
             <template v-else>
               <p class="ctx-line pop-anim">
-                <b>{{ fmtTokens(ctx.size) }}</b>
-                <span class="meta">上下文窗口 tokens；agent 未上报占用（其用量上报是累计消耗语义，不可折算），窗口来自模型元数据。</span>
+                <b>窗口未知</b>
+                <span class="meta">agent 没报上下文窗口，也没有可查的模型元数据。</span>
               </p>
             </template>
+            <!-- 本轮用量：与窗口占用分开的一条数据（ACP 的 PromptResponse.usage） -->
+            <p v-if="ctx.turn" class="ctx-line pop-anim">
+              <b>{{ fmtTokens(ctxTurnTotal) }}</b>
+              <span class="meta">最近一轮送进模型的 tokens（未命中缓存 {{ fmtTokens(ctx.turn.in) }}<template v-if="ctx.turn.cacheRead"> + 缓存命中 {{ fmtTokens(ctx.turn.cacheRead) }}</template>），输出 {{ fmtTokens(ctx.turn.out) }}</span>
+            </p>
             <div class="perm-foot pop-anim">
               数字来自 agent 的 usage_update，上下文由 agent 的会话自己管理；ACP 协议不提供压缩或清除，重开会话会丢历史。
             </div>

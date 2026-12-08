@@ -104,6 +104,11 @@ bug 类问题已于同日修复（附录 A）。
   `contextUsed/contextSize/contextCost`）；SSE done 帧带 `context`，前端轮末汇总显示
   「上下文 used/size」。单轮 in/out 记账仍以 `PromptResponse.Usage` 为准（`usage.Record`
   维度不变）；cost 是 agent 自报，仅展示、不进预算闸门（C10）。
+- **补充**（2026-12-08）：占用与用量彻底分家——占用只认 agent 自报的 `usage_update.used`，
+  Friday 不再推算（ACP 官方 RFD 否决「客户端自己算」；agent 的 `PromptResponse.Usage` 是
+  「这一轮花了多少」，不是「窗口里现在有多少」），`Thread.contextEstimated` 随之删除；
+  本轮用量另记 `turnUsage`（`in/out/cacheRead/cacheWrite`，`in` 是未命中缓存的输入，
+  总输入 = `in + cacheRead + cacheWrite`），前端分两栏显示。
 - **工作量**：小～中。
 - **实施记录**（2026-10-21）：`aggregate.go` 捕获 `UsageUpdate`；`manager.go` 落盘；
   `admin/acp.go` done 帧带水位；前端 `blocks.js`/`AgentView.vue` 展示。回归

@@ -516,7 +516,7 @@ describe('工作区页：两级栏与投影', () => {
     const chip = wrapper.get('[aria-label="上下文使用情况"]')
     expect(chip.text()).toContain('40%')
     await chip.trigger('click')
-    expect(wrapper.get('#agCtxPopover').text()).toContain('占用约 12k / 窗口 30k tokens')
+    expect(wrapper.get('#agCtxPopover').text()).toContain('占用 12k / 窗口 30k tokens')
     // 只读 + 一个“总结并新开”入口（带交接目标下拉）；没有压缩/清除
     expect(wrapper.get('#agCtxPopover').text()).toContain('总结并新开')
     // 没有压缩/清除这类动作键（协议不支持，只在说明文字里提到）
@@ -542,6 +542,43 @@ describe('工作区页：两级栏与投影', () => {
   it('agent 未上报上下文时不显示水位 chip', async () => {
     await show()
     expect(wrapper.find('[aria-label="上下文使用情况"]').exists()).toBe(false)
+  })
+
+  it('agent 没报占用时只显示窗口，并明说未上报（Friday 不替它推算）', async () => {
+    data.threads = [{ ...thread, contextUsed: 0, contextSize: 512000 }]
+    await show()
+    const chip = wrapper.get('[aria-label="上下文使用情况"]')
+    expect(chip.text()).toContain('512k')
+    expect(chip.text()).not.toContain('%')
+    await chip.trigger('click')
+    const pop = wrapper.get('#agCtxPopover').text()
+    expect(pop).toContain('agent 未上报当前占用')
+    // 没有占用数字，也不该出现任何估算标记
+    expect(pop).not.toContain('≈')
+  })
+
+  it('本轮用量与窗口占用分两栏：用量显示这一轮送进模型的 tokens', async () => {
+    data.threads = [{ ...thread, contextUsed: 12000, contextSize: 30000,
+      turnUsage: { in: 8000, out: 500, cacheRead: 3000 } }]
+    await show()
+    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
+    const pop = wrapper.get('#agCtxPopover').text()
+    expect(pop).toContain('占用 12k / 窗口 30k tokens')   // 窗口占用一栏
+    expect(pop).toContain('最近一轮送进模型的 tokens')    // 本轮用量另一栏
+    expect(pop).toContain('未命中缓存 8k')
+    expect(pop).toContain('缓存命中 3k')
+    expect(pop).toContain('输出 500')
+  })
+
+  it('只有本轮用量、没有窗口时也留得下 chip（不显示占用百分比）', async () => {
+    data.threads = [{ ...thread, contextUsed: 0, contextSize: 0,
+      turnUsage: { in: 8000, out: 500 } }]
+    await show()
+    const chip = wrapper.get('[aria-label="上下文使用情况"]')
+    expect(chip.exists()).toBe(true)
+    expect(chip.text()).not.toContain('%')
+    await chip.trigger('click')
+    expect(wrapper.get('#agCtxPopover').text()).toContain('窗口未知')
   })
 
   it('输入框挂载为可用的 ChatComposer（textarea，可输入）', async () => {

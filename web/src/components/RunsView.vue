@@ -6,6 +6,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
 import { store, toast, setMode } from '../store.js'
 import EmptyState from './art/EmptyState.vue'
+import { fmtTokens } from '../format.js'
 
 const data = reactive({
   generatedAt: '', acp: [], plans: [], goals: [], tasks: [], approvals: [], failures: [],
@@ -295,7 +296,8 @@ onUnmounted(() => {
                 <span :title="t.cwd">{{ shortPath(t.cwd) }}</span>
                 <span v-if="t.startedAt && t.state === 'running'">{{ since(t.startedAt) }}前开始</span>
                 <span v-else-if="t.state === 'interrupted'">上次运行被中断</span>
-                <span v-if="t.contextSize">上下文 {{ ctxPct(t) }}%</span>
+                <span v-if="t.contextSize && t.contextUsed">上下文 {{ ctxPct(t) }}%</span>
+                <span v-else-if="t.contextSize" title="agent 未上报上下文占用，只知窗口大小">上下文窗口 {{ fmtTokens(t.contextSize) }}</span>
               </div>
             </div>
             <div class="run-actions">

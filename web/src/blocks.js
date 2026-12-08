@@ -155,7 +155,9 @@ export function answerText(blocks) {
 export function turnTotalText(t) {
   if (!t) return ''
   let s = `本轮 · ${fmtTokens(t.in || 0)}+${fmtTokens(t.out || 0)} tokens`
-  if (t.contextSize) s += ` · 上下文 ${fmtTokens(t.contextUsed || 0)}/${fmtTokens(t.contextSize)}`
+  // 上下文占用只认 agent 自报的数字：没报占用就不写（窗口大小单列在别处），
+  // 免得出现「上下文 0/512k」这种看着像占了 0% 的误导文案。
+  if (t.contextSize && t.contextUsed) s += ` · 上下文 ${fmtTokens(t.contextUsed)}/${fmtTokens(t.contextSize)}`
   return t.ms ? `${s} · 耗时 ${(t.ms / 1000).toFixed(1)}s` : s
 }
 

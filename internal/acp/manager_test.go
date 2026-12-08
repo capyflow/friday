@@ -4054,11 +4054,12 @@ func TestLateUsageUpdateMergedIntoProjection(t *testing.T) {
 }
 
 // agent 完全不报 usage_update（0.8.4 轮内行为）：窗口从模型元数据的
-// contextLimit 兜底写入；占用用「缓存命中摊分」估算（它的标准 usage 是整轮
-// 多次模型调用的累计——cacheRead 一轮 1.2M、下一轮 720k，远超窗口——拿来当
-// 「当前占用」除以窗口会得出 242% 这种荒谬值）。估算值标 ContextEstimated，
-// 前端显示「≈」。defaultScript 发 1 个工具调用 + 收尾文本 → 步数 2。
-func TestContextLevelFallsBackToModelLimit(t *testing.T) {
+// contextLimit 兜底写入；占用**不推算**——ACP 官方的 Session Context Size and
+// Cost RFD 否决了「客户端自己算」（客户端不知道 agent 的 tokenizer 与窗口），
+// 而 agent 的标准 usage 是整轮多次模型调用的累计（cacheRead 一轮 1.2M、下一轮
+// 720k，远超窗口），拿来当「当前占用」除以窗口就是 242% 那种荒谬值。
+// 本轮用量另记在 TurnUsage：它是「花了多少」，不是「窗口占了多少」。
+func TestContextLevelFallsBackToModelLimitWithoutEstimating(t *testing.T) {
 	f := &fakeAgent{
 		models: map[string]any{
 			"currentModelId": "minimax/MiniMax-M3.1-Flash",
@@ -4084,12 +4085,14 @@ func TestContextLevelFallsBackToModelLimit(t *testing.T) {
 	if got.ContextSize != 512000 {
 		t.Fatalf("窗口应回退到模型元数据 contextLimit=512000，实际 %d", got.ContextSize)
 	}
-	// fakeAgent 固定 usage：inputTokens=10 / outputTokens=5，无 cachedRead。
-	// 步数 = 工具调用 1 + 收尾文本 1 = 2，估算 = 0/2 + 10 + 5 = 15。
-	if got.ContextUsed != 15 {
-		t.Fatalf("占用应按缓存命中摊分估算为 15，实际 %d", got.ContextUsed)
+	if got.ContextUsed != 0 {
+		t.Fatalf("agent 未上报占用时不该推算占用，实际 %d", got.ContextUsed)
 	}
-	if !got.ContextEstimated {
-		t.Fatal("估算值必须标 ContextEstimated（前端据此显示「≈」）")
+	// fakeAgent 固定 usage：inputTokens=10 / outputTokens=5，无 cachedRead。
+	if got.TurnUsage == nil {
+		t.Fatal("本轮用量应单独记在 TurnUsage")
+	}
+	if got.TurnUsage.In != 10 || got.TurnUsage.Out != 5 {
+		t.Fatalf("本轮用量应为 10/5，实际 %+v", got.TurnUsage)
 	}
 }
