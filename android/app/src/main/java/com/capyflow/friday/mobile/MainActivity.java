@@ -3,6 +3,7 @@ package com.capyflow.friday.mobile;
 import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
 import android.net.http.SslError;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -20,6 +21,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -185,71 +187,180 @@ public class MainActivity extends AppCompatActivity {
 
     /* ---------- 连接视图 ---------- */
 
+    /* ---------- 连接视图（现代移动 App 风） ---------- */
+
+    // 设计令牌：与 Friday 桌面端的 indigo 主色系对齐，浅色渐变背景 + 白色卡片
+    private static final int C_BG_TOP = 0xFFEEF2FF;     // 背景渐变上端（淡 indigo）
+    private static final int C_BG_BOTTOM = 0xFFF8FAFC;  // 背景渐变下端
+    private static final int C_CARD = 0xFFFFFFFF;       // 卡片底
+    private static final int C_FG = 0xFF0F172A;         // 主文字
+    private static final int C_MUTED = 0xFF64748B;      // 次要文字
+    private static final int C_FAINT = 0xFF94A3B8;      // 辅助文字
+    private static final int C_BORDER = 0xFFE2E8F0;     // 输入框描边
+    private static final int C_INDIGO = 0xFF4F46E5;     // 主色（按钮/焦点/当前项）
+    private static final int C_INDIGO_DEEP = 0xFF7C3AED; // 渐变另一端
+    private static final int C_PILL_BG = 0xFFEEF2FF;    // 「切换」pill 底
+
+    /** 线性渐变背景（连接页整页 + 主按钮/logo 块共用）。 */
+    private GradientDrawable gradient(int from, int to, float cornerPx, int angle) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{from, to});
+        if (cornerPx > 0) d.setCornerRadius(cornerPx);
+        d.setGradientCenter(0.3f, 0.3f);
+        if (angle >= 0) d.setOrientation(angleFor(angle));
+        return d;
+    }
+
+    private static GradientDrawable.Orientation angleFor(int angle) {
+        switch (angle) {
+            case 0: return GradientDrawable.Orientation.LEFT_RIGHT;
+            case 45: return GradientDrawable.Orientation.TL_BR;
+            case 90: return GradientDrawable.Orientation.TOP_BOTTOM;
+            default: return GradientDrawable.Orientation.TL_BR;
+        }
+    }
+
+    /** 白色圆角卡片（可带描边）。 */
+    private GradientDrawable card(float cornerPx, int strokeColor, float strokePx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(C_CARD);
+        d.setCornerRadius(cornerPx);
+        if (strokeColor != 0) {
+            d.setStroke((int) strokePx, strokeColor);
+        }
+        return d;
+    }
+
     private void buildConnectView() {
         connectView = new LinearLayout(this);
         connectView.setOrientation(LinearLayout.VERTICAL);
-        connectView.setPadding(dp(28), dp(80), dp(28), dp(28));
+        connectView.setBackground(gradient(C_BG_TOP, C_BG_BOTTOM, 0, 90));
+        connectView.setPadding(dp(24), dp(56), dp(24), dp(24));
         connectView.setGravity(Gravity.CENTER_HORIZONTAL);
         connectView.setVisibility(View.GONE);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER_HORIZONTAL);
+        scroll.addView(page, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        connectView.addView(scroll, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        TextView brand = new TextView(this);
-        brand.setText("小五");
-        brand.setTextSize(30);
-        brand.setGravity(Gravity.CENTER);
-        connectView.addView(brand);
+        // 品牌块：渐变圆角方形 + 白色首字
+        TextView logo = new TextView(this);
+        logo.setText("小");
+        logo.setTextColor(0xFFFFFFFF);
+        logo.setTextSize(24);
+        logo.setGravity(Gravity.CENTER);
+        logo.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        logo.setBackground(gradient(C_INDIGO, C_INDIGO_DEEP, dp(18), 45));
+        logo.setElevation(dp(4));
+        page.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+
+        // 大标题 + 副标题（左对齐，现代移动 App 的 hero 区）
+        TextView title = new TextView(this);
+        title.setText("连接到 Friday");
+        title.setTextColor(C_FG);
+        title.setTextSize(26);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        page.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 标题/logo 都左对齐：整页内容从 logo 起左对齐排布
+        ((LinearLayout.LayoutParams) logo.getLayoutParams()).gravity = Gravity.START;
+        ((LinearLayout.LayoutParams) title.getLayoutParams()).gravity = Gravity.START;
+        title.setPadding(0, dp(18), 0, 0);
 
         TextView sub = new TextView(this);
-        sub.setText("连接到电脑上的 Friday（同一 Wi-Fi）");
+        sub.setText("输入电脑上 Friday 的服务地址，或扫码一次配对");
+        sub.setTextColor(C_MUTED);
         sub.setTextSize(14);
-        sub.setAlpha(0.65f);
-        sub.setPadding(0, dp(6), 0, dp(32));
-        connectView.addView(sub);
+        sub.setPadding(0, dp(6), 0, 0);
+        page.addView(sub, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                0));
+        ((LinearLayout.LayoutParams) sub.getLayoutParams()).gravity = Gravity.START;
+
+        // 地址输入卡：白色圆角容器 + 前缀图标 + 无背景输入框
+        LinearLayout inputCard = new LinearLayout(this);
+        inputCard.setOrientation(LinearLayout.HORIZONTAL);
+        inputCard.setGravity(Gravity.CENTER_VERTICAL);
+        inputCard.setBackground(card(dp(16), C_BORDER, dp(1)));
+        inputCard.setPadding(dp(16), 0, dp(16), 0);
+        inputCard.setMinimumHeight(dp(56));
+
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageResource(R.drawable.ic_server);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        inputCard.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
 
         addrInput = new EditText(this);
-        addrInput.setHint("192.168.10.242:45679");
+        addrInput.setHint("电脑IP:端口");
         addrInput.setInputType(android.text.InputType.TYPE_TEXT_VARIATION_URI);
         addrInput.setSingleLine(true);
-        addrInput.setTextSize(16); // ≥16 免聚焦自动放大
-        connectView.addView(addrInput, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(18), 0, 0);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+        addrInput.setTextSize(16);
+        addrInput.setTextColor(C_FG);
+        addrInput.setHintTextColor(C_FAINT);
+        addrInput.setBackground(null); // 容器就是卡片，输入框自身透明
+        addrInput.setPadding(dp(12), dp(14), 0, dp(14));
+        inputCard.addView(addrInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputLp.setMargins(0, dp(24), 0, 0);
+        page.addView(inputCard, inputLp);
 
+        // 主按钮：整宽渐变「连接」（触摸目标 54dp ≥ 48dp 规范）
         Button connect = new Button(this);
         connect.setText("连接");
+        connect.setTextSize(16);
+        connect.setTextColor(0xFFFFFFFF);
+        connect.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        connect.setAllCaps(false);
+        connect.setBackground(gradient(C_INDIGO, C_INDIGO_DEEP, dp(16), 45));
+        connect.setStateListAnimator(null);
+        connect.setElevation(dp(3));
         connect.setOnClickListener(v -> connect());
-        row.addView(connect, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams connectLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
+        connectLp.setMargins(0, dp(16), 0, 0);
+        page.addView(connect, connectLp);
 
+        // 次按钮：整宽描边「扫码配对」
         Button scan = new Button(this);
         scan.setText("扫码配对");
+        scan.setTextSize(16);
+        scan.setTextColor(C_FG);
+        scan.setAllCaps(false);
+        scan.setBackground(card(dp(16), 0xFFCBD5E1, dp(1)));
+        scan.setStateListAnimator(null);
         scan.setOnClickListener(v -> startScan());
-        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        scanLp.setMarginStart(dp(10));
-        row.addView(scan, scanLp);
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
+        scanLp.setMargins(0, dp(12), 0, 0);
+        page.addView(scan, scanLp);
 
-        connectView.addView(row, rowLp);
-
-        // 地址簿区块：内容由 refreshAddrBook 填，空列表时整块隐藏（不留空白占位）
+        // 地址簿区块：内容由 refreshAddrBook 填，空列表时整块隐藏
         addrBookBox = new LinearLayout(this);
         addrBookBox.setOrientation(LinearLayout.VERTICAL);
-        addrBookBox.setPadding(0, dp(18), 0, 0);
+        addrBookBox.setPadding(0, dp(24), 0, 0);
         addrBookBox.setVisibility(View.GONE);
-        connectView.addView(addrBookBox, new LinearLayout.LayoutParams(
+        page.addView(addrBookBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView foot = new TextView(this);
-        foot.setText("服务端地址 = 电脑的局域网 IP + 局域网门端口\n（电脑端「设置 → 手机连接」可查看）");
+        foot.setText("服务端地址 = 电脑的局域网 IP + 局域网端口\n电脑端「设置 → 手机连接」可查看");
         foot.setTextSize(12);
-        foot.setAlpha(0.55f);
+        foot.setTextColor(C_FAINT);
         foot.setGravity(Gravity.CENTER);
+        foot.setLineSpacing(dp(3), 1f);
         LinearLayout.LayoutParams footLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footLp.gravity = Gravity.CENTER_HORIZONTAL;
         footLp.topMargin = dp(28);
-        connectView.addView(foot, footLp);
+        page.addView(foot, footLp);
     }
 
     /* ---------- 离线页 ---------- */
@@ -748,9 +859,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 渲染地址簿区块：每行 label + 「切换」按钮，点一下就切到该 origin
-     * （复用 openWebView，证书 pin 与地址记忆逻辑照旧）。空列表时整块不渲染，
-     * 不留空白占位。当前地址已在册时标「当前」。
+     * 渲染地址簿区块：每条一张白色圆角卡（label + 右侧「切换」pill），当前连接的
+     * 那条加 indigo 圆点并把 pill 变成灰底「当前」（不可点）。空列表时整块不渲染。
      */
     private void refreshAddrBook() {
         if (addrBookBox == null) return;
@@ -765,38 +875,77 @@ public class MainActivity extends AppCompatActivity {
         TextView title = new TextView(this);
         title.setText("已保存的地址");
         title.setTextSize(13);
-        title.setAlpha(0.6f);
-        title.setPadding(0, 0, 0, dp(6));
+        title.setTextColor(C_FAINT);
+        title.setPadding(0, 0, 0, dp(10));
         addrBookBox.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         for (AddrEntry e : list) {
             final String origin = e.origin;
             boolean isCurrent = origin.equals(currentOrigin);
 
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(4), 0, dp(4));
+            // 每条一张卡：白底 16dp 圆角，当前条加 indigo 描边
+            LinearLayout rowCard = new LinearLayout(this);
+            rowCard.setOrientation(LinearLayout.HORIZONTAL);
+            rowCard.setGravity(Gravity.CENTER_VERTICAL);
+            rowCard.setBackground(card(dp(16), isCurrent ? C_INDIGO : 0, isCurrent ? dp(1.5f) : 0));
+            rowCard.setPadding(dp(14), dp(12), dp(8), dp(12));
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.topMargin = dp(8);
+            addrBookBox.addView(rowCard, cardLp);
 
+            if (isCurrent) {
+                View dot = new View(this);
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setColor(C_INDIGO);
+                dotBg.setShape(GradientDrawable.OVAL);
+                dot.setBackground(dotBg);
+                LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+                dotLp.setMarginEnd(dp(10));
+                rowCard.addView(dot, dotLp);
+            }
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
             TextView label = new TextView(this);
-            label.setText(isCurrent ? e.label + "（当前）" : e.label);
+            label.setText(e.label);
             label.setTextSize(15);
-            label.setAlpha(isCurrent ? 1f : 0.85f);
-            label.setSingleLine(true);
-            row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            Button sw = new Button(this);
-            sw.setText("切换");
-            sw.setOnClickListener(v -> {
-                prefs.edit().putString(KEY_ADDR, origin).apply();
-                openWebView(origin, null); // 与手输地址同一条路径：pin、地址簿、离线页都照旧
-            });
-            row.addView(sw, new LinearLayout.LayoutParams(
+            label.setTextColor(C_FG);
+            label.setTypeface(isCurrent ? android.graphics.Typeface.DEFAULT_BOLD
+                    : android.graphics.Typeface.DEFAULT);
+            col.addView(label, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            rowCard.addView(col, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            addrBookBox.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            // 右侧操作：当前条显示灰底「当前」，其余给 indigo 浅底「切换」pill
+            Button act = new Button(this);
+            act.setTextSize(13);
+            act.setAllCaps(false);
+            act.setStateListAnimator(null);
+            act.setMinWidth(0);
+            act.setMinimumWidth(0);
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius(dp(14));
+            if (isCurrent) {
+                pill.setColor(0xFFF1F5F9);
+                act.setText("当前");
+                act.setTextColor(C_FAINT);
+                act.setEnabled(false);
+            } else {
+                pill.setColor(C_PILL_BG);
+                act.setText("切换");
+                act.setTextColor(C_INDIGO);
+                act.setOnClickListener(v -> {
+                    prefs.edit().putString(KEY_ADDR, origin).apply();
+                    openWebView(origin, null); // 与手输地址同一条路径：pin、地址簿、离线页都照旧
+                });
+            }
+            act.setBackground(pill);
+            act.setPadding(dp(14), 0, dp(14), 0);
+            rowCard.addView(act, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         }
     }
 
@@ -1035,6 +1184,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }
