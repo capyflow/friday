@@ -34,6 +34,7 @@ import (
 	"github.com/capyflow/friday/internal/config"
 	"github.com/capyflow/friday/internal/eventbus"
 	"github.com/capyflow/friday/internal/memory"
+	"github.com/capyflow/friday/internal/skill"
 	"github.com/capyflow/friday/internal/usage"
 )
 
@@ -119,6 +120,9 @@ type Thread struct {
 	ContextUsed int     `json:"contextUsed,omitempty"`
 	ContextSize int     `json:"contextSize,omitempty"`
 	ContextCost float64 `json:"contextCost,omitempty"`
+	// ContextEstimated 为真时 ContextUsed 是 Friday 的估算值（按缓存命中摊分，
+	// 见 sendTurn 轮末落盘处），不是 agent 自报——前端标注「≈ 估算」。
+	ContextEstimated bool `json:"contextEstimated,omitempty"`
 	// CapChoices 记用户手动选过的能力值（capID → value：模型/思考强度/审批模式等）。
 	// agent 侧不一定把这些存进会话（重开后常回默认），所以 Friday 记一份"意图"，
 	// 每次（重）建立会话后按它重放一遍；见 reapplyChoices。
@@ -503,6 +507,12 @@ type Manager struct {
 	langFn   func() string
 	approver *approval.Queue
 	memory   *memory.WikiStore // 工作区项目记忆（可为 nil：不注入项目速览）
+	// skills 是技能仓库（SetSkills 注入）：外部 agent 的技能正文随这一轮的问题
+	// 带过去（见 skill.go）。nil 时不注入任何技能（技能层未启用）。
+	skills *skill.Store
+	// skillAuto 控制是否允许按消息内容自动匹配技能（对应配置 skills.autoTrigger）。
+	// 显式点名（/skill 名）不受它影响。
+	skillAuto bool
 	// notifier 是系统提示桥（key 幂等，见 notification.Center.PostOnce）：只在
 	// "人不在这一页上也得知道"的两个时刻用——审批卡入队、一轮结束。未注入时
 	// 静默跳过（测试、或没装配通知中心的运行形态）。
@@ -1742,6 +1752,27 @@ func (m *Manager) SetMemory(store *memory.WikiStore) {
 	m.mu.Unlock()
 }
 
+// SetSkills 注入技能仓库与自动匹配开关（启动时调用一次）。
+//
+// 为什么需要它：外部 agent 收不到 Friday 的系统提示词，内置 agent 那套
+// 「命中技能 → 正文注入系统提示词」的机制对它们无效（见 skill.go）。
+// 这里把仓库交给 ACP 层，让命中技能的轮次把正文随问题带过去。
+//
+// 注入仓库而不是快照：后台增删改技能只需 Store.Reload，不必重建 Manager。
+func (m *Manager) SetSkills(store *skill.Store, autoTrigger bool) {
+	m.mu.Lock()
+	m.skills = store
+	m.skillAuto = autoTrigger
+	m.mu.Unlock()
+}
+
+// skillStore 返回技能仓库与自动匹配开关（没装配时是 nil / false）。
+func (m *Manager) skillStore() (*skill.Store, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.skills, m.skillAuto
+}
+
 // SetLanguage 注入回复语言的取值函数（启动时调用一次）。
 //
 // 为什么单独一个注入点：ACP 这边拿得到的是 AcpConfig（智能体段），而语言是全局
@@ -2403,6 +2434,14 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	// 本该是规则的东西。
 	if !agentCfg.Builtin {
 		blocks = append([]acp.ContentBlock{acp.TextBlock(agent.LanguageRule(m.language()))}, blocks...)
+		// 技能正文同理：外部 agent 收不到 Friday 的系统提示词，命中技能的轮次
+		// 把正文随问题带过去，它不必知道 Friday 有技能这回事。
+		// 内置 agent 不走这条——它的技能由 Brain 注入系统提示词（brain.go 的
+		// resolveSkill），这里再带一份就成了同一份正文出现两次。
+		store, auto := m.skillStore()
+		if block := skillBlock(resolveSkill(text, store, auto)); block != "" {
+			blocks = append([]acp.ContentBlock{acp.TextBlock(block)}, blocks...)
+		}
 	}
 	briefSession := th.SessionID
 
@@ -2682,19 +2721,34 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 		// 投影此刻覆盖到的事件序号（轮末收尾事件 turn.end 在落盘之后才广播，不算
 		// 在内）。与落盘放在同一把锁里：读投影的人拿到的「内容 + 序号」必然配套。
 		m.projSeqs[id] = m.seqs[acpSession(id)]
-		// 上下文水位：只在 agent 报了合理值时写（used ≤ size）。minimax-code
-		// 0.8.4 的 PromptResponse.Usage 是**整轮内多次模型调用的累计**（cacheRead
-		// 一轮 1.2M、下一轮 720k，远超窗口）——拿它当「当前上下文占用」除以窗口
-		// 会得出 242% 这种荒谬值，宁可缺席也不猜。窗口本身可靠（模型元数据
-		// contextLimit），size 单独写，前端据此显示「窗口 Nk · 占用未上报」。
+		// 上下文水位：优先 agent 自报（usage_update，used ≤ size 才可信）。
+		// 没有可信自报时按「缓存命中摊分」估算：0.8.4 的标准 usage 是整轮内
+		// 多次模型调用的累计（cacheRead 一轮 1.2M、下一轮 720k，远超窗口），
+		// 而每步 prompt ≈ 当前上下文且几乎全部命中缓存，所以
+		//   上下文 ≈ cacheRead / 模型调用步数 + 本轮非缓存输入 + 输出
+		// 步数 ≈ 首次出现的工具调用数 + 1。用真实会话验证：三轮独立估算
+		// 153k / 68k / 85k，中间的下降对应 agent 的上下文压缩事件，自洽且
+		// 远小于窗口。估算值标 ContextEstimated，前端显示「≈」。窗口本身来自
+		// 模型元数据 contextLimit，可靠；推不出占用时只写窗口，不猜。
 		used, size, cost, _ := sink.context()
 		if size == 0 {
 			size = contextLimitFor(lv.getModelState())
+		}
+		estimated := false
+		if size > 0 && (used <= 0 || used > size) {
+			if calls := sink.toolCallCount() + 1; calls > 0 {
+				est := int(result.CacheRead)/calls + int(result.In) + int(result.Out)
+				if est > 0 && est <= size {
+					used = est
+					estimated = true
+				}
+			}
 		}
 		if size > 0 && used > 0 && used <= size {
 			current.ContextUsed = used
 			current.ContextSize = size
 			current.ContextCost = cost
+			current.ContextEstimated = estimated
 		} else if size > 0 {
 			current.ContextSize = size
 		}
