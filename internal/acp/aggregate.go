@@ -90,10 +90,25 @@ type turnSink struct {
 	// quiet 表示"这一轮还没收到任何 update"。看门狗在另一条 goroutine 上读它，
 	// 所以必须是 atomic（handle() 只在 pump goroutine 上写）。
 	quiet atomic.Bool
+
+	// lastAt 是最近一次收到 update 的时刻（尾部静默看门狗用，见 manager.go 的
+	// turnTailIdleNotice）。只在 pump goroutine 上写，看门狗 goroutine 上读——
+	// time.Time 的读写不是原子的，但这里只要求"大致对"， races 检测下仍需锁或
+	// atomic；用 atomic.Int64 存 UnixNano。
+	lastAtNano atomic.Int64
 }
 
 // sawNothing 报告到目前为止这一轮有没有收到过任何动静（文本/工具/用量都算）。
 func (s *turnSink) sawNothing() bool { return s.quiet.Load() }
+
+// idleFor 距最近一条 update 过去了多久（尾部静默看门狗用）。
+func (s *turnSink) idleFor() time.Duration {
+	last := s.lastAtNano.Load()
+	if last == 0 {
+		return time.Since(s.startedAt)
+	}
+	return time.Since(time.Unix(0, last))
+}
 
 // allText 返回本轮全部回答文本。
 func (s *turnSink) allText() string { return s.all.String() }
@@ -108,12 +123,14 @@ func newTurnSink(hooks TurnHooks, agent string) *turnSink {
 		toolTitles: map[string]string{}, toolStatus: map[string]string{}, toolDetail: map[string]string{},
 		toolInput: map[string]string{}, toolOutput: map[string]string{}, toolBlockIdx: map[string]int{}}
 	s.quiet.Store(true)
+	s.lastAtNano.Store(time.Now().UnixNano())
 	return s
 }
 
 // handle 消费一条 update（在 turn 的 pump goroutine 上串行调用）。
 func (s *turnSink) handle(n acp.SessionNotification) {
 	s.rawUpdates++
+	s.lastAtNano.Store(time.Now().UnixNano())
 	s.quiet.Store(false) // 收到动静，看门狗不再报"没回音"
 	u := n.Update
 	switch {

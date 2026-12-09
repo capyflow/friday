@@ -55,6 +55,14 @@ var stopKillGrace = 8 * time.Second
 // 干等几分钟不出一句话，用户只会以为界面坏了。测试会改小。
 var turnSilenceNotice = 30 * time.Second
 
+// turnTailIdleNotice 是"有过输出之后"的尾部静默阈值：agent 流了一阵之后长时间
+// 再无任何 update，也不把 prompt 响应发回来（mcode 0.8.5 与 codebuddy 2.189 都
+// 实测过：进程空闲、不再吐字，一轮永远不结束，用户只能靠点停止收尾——停止会
+// 取消轮次并把残余缓冲冲出来，所以"最后几个字"要点了停止才出现）。看门狗到点
+// 只发一条状态提醒，不替用户停——构建/测试这类长任务中间也可能长时间没输出，
+// 自动停会有误杀。测试会改小。
+var turnTailIdleNotice = 3 * time.Minute
+
 // busyRetryDelay 是 busy 自愈里 session/cancel 之后等 agent 收尾的宽限：取消只是
 // 通知、没有回执，给运行时一点 abort 的余地再重发。测试会改小。
 var busyRetryDelay = 800 * time.Millisecond
@@ -114,7 +122,10 @@ type Thread struct {
 	// （同一时刻再按 CreatedAt 倒序）。为什么不用 UpdatedAt：它是末轮落盘时刻，
 	// 一轮跑几十分钟时列表要等收尾才动，而且改名/切换能力也会推到它——都不是
 	// 「用户刚问过」。旧投影没有这个字段，读取时退回 UpdatedAt / CreatedAt。
-	ActiveAt time.Time `json:"activeAt,omitempty"`
+	// 用指针 + omitempty：time.Time 的 omitempty 不生效，零值会序列化成
+	// "0001-01-01T00:00:00Z" 落进投影（0.7.19~0.7.22 期间落盘过 102 条），前端
+	// 拿它算「多久之前」就出现「24665 个月」这种时间错乱。
+	ActiveAt *time.Time `json:"activeAt,omitempty"`
 	// SessionID 是 agent 侧会话 ID：空闲回收/Friday 重启后经 session/load 重接的凭据。
 	SessionID string  `json:"sessionId,omitempty"`
 	State     string  `json:"state"`
@@ -727,8 +738,8 @@ func (m *Manager) List() []Thread {
 // 老投影没有 ActiveAt 时退回 UpdatedAt（末轮落盘），再退回 CreatedAt——
 // 缺失字段不该被当成「从未活跃」。
 func threadActiveAt(th *Thread) time.Time {
-	if !th.ActiveAt.IsZero() {
-		return th.ActiveAt
+	if th.ActiveAt != nil && !th.ActiveAt.IsZero() {
+		return *th.ActiveAt
 	}
 	if !th.UpdatedAt.IsZero() {
 		return th.UpdatedAt
@@ -2322,7 +2333,8 @@ func (m *Manager) Send(ctx context.Context, id, text string, imgs []Image, hooks
 	// 直接发送也是「用户刚提问」：列表排序按它把会话顶上去（与 SubmitTurn 同口径）。
 	m.mu.Lock()
 	if th := m.threads[id]; th != nil {
-		th.ActiveAt = time.Now()
+		now := time.Now()
+		th.ActiveAt = &now
 	}
 	m.mu.Unlock()
 	return m.sendTurn(ctx, id, newTurnID(), text, imgs, hooks, eventbus.Origin{})
@@ -2420,7 +2432,8 @@ func (m *Manager) enqueueTurn(ctx context.Context, id string, t *queuedTurn) (st
 	// 用户刚提问：活跃时间以这次提问为准（排队等待也算——用户要的是这条会话
 	// 立刻浮到列表上层，而不是等前面的轮次跑完）。
 	if th := m.threads[id]; th != nil {
-		th.ActiveAt = time.Now()
+		now := time.Now()
+		th.ActiveAt = &now
 	}
 	busy := m.threadBusyLocked(id)
 	start := !busy && !m.dispatching[id]
@@ -2865,6 +2878,37 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 			"可以先停止这一轮，或到终端跑一次 %s 看它是否可用。",
 			th.Agent, int(turnSilenceNotice/time.Second), th.Agent))
 	})
+	// 尾部静默看门狗：与上面的静默看门狗互补——那边管"从头就没动静"，这边管
+	// "说过话之后突然安静下来"。agent 干完活却不发 prompt 响应时，一轮会永远
+	// 停在这里，最后一段文本也压在缓冲里不出现；到点先说一声，把"可以放心停止"
+	// 讲清楚（停止会取消轮次并冲出残余缓冲，已收到的内容都在）。只提醒不动作。
+	tailStop := make(chan struct{})
+	defer close(tailStop)
+	go func() {
+		tick := turnTailIdleNotice / 4
+		if tick < 100*time.Millisecond {
+			tick = 100 * time.Millisecond // 测试把阈值改得很小时也跟得上
+		}
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-tailStop:
+				return
+			case <-turnDone:
+				return
+			case <-tctx.Done():
+				return
+			case <-ticker.C:
+				if sink.sawNothing() || sink.idleFor() < turnTailIdleNotice {
+					continue
+				}
+				hooks.status(fmt.Sprintf("%s 已 %d 分钟没有任何新输出：它可能已经干完但没正常收尾，也可能在跑一段没有输出的长任务（构建/测试）。可以先停止这一轮——已收到的内容都在，停止时会把结尾补上。",
+					th.Agent, int(sink.idleFor()/time.Minute)))
+				return
+			}
+		}
+	}()
 	started := time.Now()
 	// 用 tctx（摘掉了调用方取消信号的）而不是 ctx：断线不该中止这一轮。
 	res, promptErr := lv.proc.conn.Prompt(tctx, acp.PromptRequest{

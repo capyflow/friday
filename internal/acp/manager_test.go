@@ -4512,9 +4512,10 @@ func TestListOrdersByActiveAtThenCreatedAt(t *testing.T) {
 
 	now := time.Now()
 	m.mu.Lock()
-	m.threads[a.ID].ActiveAt = now.Add(-time.Hour)
+	past := now.Add(-time.Hour)
+	m.threads[a.ID].ActiveAt = &past
 	m.threads[a.ID].CreatedAt = now.Add(-2 * time.Hour)
-	m.threads[b.ID].ActiveAt = now.Add(-time.Hour)
+	m.threads[b.ID].ActiveAt = &past
 	m.threads[b.ID].CreatedAt = now.Add(-time.Hour)
 	m.mu.Unlock()
 
@@ -4528,7 +4529,8 @@ func TestListOrdersByActiveAtThenCreatedAt(t *testing.T) {
 
 	// a 刚被提问（活跃时间更新）→ 立刻浮到最前，即便它创建得更早。
 	m.mu.Lock()
-	m.threads[a.ID].ActiveAt = now
+	fresh := now
+	m.threads[a.ID].ActiveAt = &fresh
 	m.mu.Unlock()
 	list = m.List()
 	if list[0].ID != a.ID {
@@ -4544,14 +4546,64 @@ func TestSendRecordsActiveAt(t *testing.T) {
 	th := mustThread(t, m)
 
 	m.mu.Lock()
-	before := m.threads[th.ID].ActiveAt
+	var before time.Time
+	if p := m.threads[th.ID].ActiveAt; p != nil {
+		before = *p
+	}
 	m.mu.Unlock()
 
 	if _, err := m.Send(context.Background(), th.ID, "问一个问题", nil, TurnHooks{}); err != nil {
 		t.Fatalf("Send 失败: %v", err)
 	}
 	got, _ := m.Get(th.ID)
-	if got.ActiveAt.IsZero() || !got.ActiveAt.After(before) {
+	if got.ActiveAt == nil || !got.ActiveAt.After(before) {
 		t.Fatalf("提问后应记录活跃时间，before=%v after=%v", before, got.ActiveAt)
+	}
+}
+
+// agent 流了一阵之后突然安静、prompt 响应迟迟不回来（mcode 0.8.5 / codebuddy
+// 2.189 实测会这样）：不能让人对着停住的界面干等，到点给一条"可以放心停止"的
+// 状态帧——停止会冲出残余缓冲，"最后几个字"就靠它补上。
+func TestTailIdleWatchdogNoticesStalledTail(t *testing.T) {
+	old := turnTailIdleNotice
+	turnTailIdleNotice = 150 * time.Millisecond
+	defer func() { turnTailIdleNotice = old }()
+
+	f := &fakeAgent{promptScript: func(fc *fakeConn, sid string) string {
+		fc.w.notify("session/update", update(sid, "agent_message_chunk",
+			map[string]any{"content": textBlock("先说半句")}))
+		time.Sleep(600 * time.Millisecond) // 之后既不吐字也不收尾
+		return "end_turn"
+	}}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	hooks, statuses := statusLog()
+	if _, err := m.Send(context.Background(), th.ID, "继续", nil, hooks); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	joined := strings.Join(statuses(), "\n")
+	if !strings.Contains(joined, "没有任何新输出") {
+		t.Fatalf("尾部静默到点应给一条状态帧，实际 %q", joined)
+	}
+	if !strings.Contains(joined, "fake") {
+		t.Fatalf("提示要点名是哪个 agent，实际 %q", joined)
+	}
+}
+
+// 反例：agent 正常收尾（哪怕中途有过输出）不该报尾部静默。
+func TestTailIdleWatchdogStaysQuietOnNormalEnd(t *testing.T) {
+	old := turnTailIdleNotice
+	turnTailIdleNotice = 50 * time.Millisecond
+	defer func() { turnTailIdleNotice = old }()
+
+	f := &fakeAgent{promptScript: defaultScript}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+	hooks, statuses := statusLog()
+	if _, err := m.Send(context.Background(), th.ID, "在吗", nil, hooks); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	if strings.Contains(strings.Join(statuses(), "\n"), "没有任何新输出") {
+		t.Fatalf("正常收尾不该报尾部静默: %v", statuses())
 	}
 }
