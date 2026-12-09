@@ -71,8 +71,12 @@ function trailingThinkBeforeText(blocks) {
 // 思考增量并入本轮的思考块；本轮还没有就新起一块，并插在正文块前面
 // （网关把思考分片发在正文之后，时间线上仍按"先思考后回答"读）。
 export function pushThinking(m, delta) {
+  if (!delta) return
   const ti = blockIndex(m, 'think')
   if (ti >= 0) { m.blocks[ti].text += delta; return }
+  // 纯空白也不新起块：它既看不见，还会在外层被当成一次「思考」（时间线上一盏
+  // 空的灯泡）。已有思考块时仍追加，保留段内空白。
+  if (!delta.trim()) return
   const block = { kind: 'think', text: delta, meta: '', open: false, round: m.round }
   const xi = blockIndex(m, 'text')
   if (xi >= 0) m.blocks.splice(xi, 0, block)
@@ -135,10 +139,16 @@ export function closeRunningTools(m) {
 
 // 回答增量并入本轮的正文块；工具调用之后的新一轮回答另起一块。
 export function pushText(m, delta) {
+  if (!delta) return
   m.text += delta
   const xi = blockIndex(m, 'text')
   if (xi >= 0) m.blocks[xi].text += delta
-  else m.blocks.push({ kind: 'text', text: delta, round: m.round })
+  else if (delta.trim()) {
+    // 纯空白不新起正文块：agent 常在工具调用前后发 "\n"/" " 这类分片，单独
+    // 成块后时间线会以「出现正文」为界，把一段连续的思考/工具拆成好几个过程行
+    // （261209 现场：同一轮被拆成四行「1 次思考 · 1 次工具调用」）。
+    m.blocks.push({ kind: 'text', text: delta, round: m.round })
+  }
 }
 
 // answerText 提取一条回答的正文：只取 text 块（思考、工具调用不进剪贴板），

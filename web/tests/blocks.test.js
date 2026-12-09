@@ -135,3 +135,30 @@ describe('回放与直播的时间线同口径', () => {
     expect(blocks.map(b => b.kind)).toEqual(['think', 'text'])
   })
 });
+
+// 261209：agent 常在工具调用前后发 "\n"/" " 这类空白分片。空白正文块会成为
+// 时间线的过程边界，把一段连续的思考/工具拆成好几行。
+describe('空白增量不新起块', () => {
+  it('空白正文分片不建块；有正文块时照常追加，保留段内空白', () => {
+    const m = { blocks: [], text: '', round: 0 }
+    pushText(m, '\n')
+    pushText(m, ' ')
+    expect(m.blocks).toHaveLength(0)
+    pushText(m, '回答')
+    expect(m.blocks).toHaveLength(1)
+    expect(m.blocks[0].text).toBe('回答')
+    pushText(m, ' 继续')
+    expect(m.blocks[0].text).toBe('回答 继续')
+  })
+
+  it('空串与纯空白思考都不建块；真实思考照常合并', () => {
+    const m = { blocks: [], round: 0 }
+    pushThinking(m, '')
+    pushThinking(m, '\n')
+    expect(m.blocks).toHaveLength(0)
+    pushThinking(m, '先想')
+    pushThinking(m, '一步')
+    expect(m.blocks).toHaveLength(1)
+    expect(m.blocks[0].text).toBe('先想一步')
+  })
+})

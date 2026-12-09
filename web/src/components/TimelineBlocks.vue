@@ -72,6 +72,11 @@ function onTextClick(e) {
 const rows = computed(() => {
   const flat = []
   props.blocks.forEach((b, bi) => {
+    // 纯空白正文块既不可见，也不能当过程边界：agent 常在工具调用前后发 "\n"
+    // 这类分片，留档里它就是一条空文本块——按「出现正文」切分会把一段连续的
+    // 思考/工具拆成好几行（261209 现场：一轮被拆成四段「1 次思考 · 1 次工具调用」）。
+    // 这里兜住历史数据；实时路径由 blocks.pushText 不再建空白块（同口径）。
+    if (b.kind === 'text' && !(b.text || '').trim()) return
     const last = flat[flat.length - 1]
     if (b.kind === 'tool' && last && last.stack) { last.items.push(b); last.keys.push(bi); return }
     if (b.kind === 'tool') { flat.push({ stack: true, items: [b], keys: [bi] }); return }

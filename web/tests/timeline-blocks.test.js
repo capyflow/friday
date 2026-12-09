@@ -102,6 +102,23 @@ describe('连续的思考与工具行并成一个过程行', () => {
     expect(w.get('.proc > .tool-head .step-name').text()).toBe('先想想用户要什么')
     expect(w.get('.proc .step-ico').classes()).toContain('live')
   })
+
+  // 261209 现场：一轮被拆成四行「1 次思考 · 1 次工具调用」。原因是 agent 在
+  // 工具调用前后发的 "\n" 分片被当成正文块，而正文块是过程行的边界。
+  it('纯空白正文块不算过程边界：留档里的空分片不该把一轮拆成多段', () => {
+    const w = mountRows([
+      think('一'),
+      { kind: 'text', text: '\n' },
+      tool('c1', 'read_file'),
+      { kind: 'text', text: '  ' },
+      think('二'),
+      tool('c2', 'web_search'),
+    ])
+    expect(w.findAll('.proc')).toHaveLength(1)
+    expect(w.get('.proc > .tool-head .step-name').text()).toBe('2 次思考 · 2 次工具调用')
+    // 空白块也不渲染成空行
+    expect(w.findAll('.turn-text')).toHaveLength(0)
+  })
 })
 
 describe('正文里的文件链接转预览', () => {
