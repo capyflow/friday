@@ -99,9 +99,12 @@ export function applyEvent(ev, ctx) {
       if (ctx.onRemoteUser) ctx.onRemoteUser(tail)
       return
     }
-    // images 两种形态：ACP 侧给的是图片数量，主会话给的是附件 id 数组。
-    // 这里统一成数组，makeUser 自己按需要取用。
-    const imgs = Array.isArray(ev.images) ? ev.images : []
+    // images 三种形态：ACP 侧给数量 + imageIds（拼 /api/upload/<id> 回显原图），
+    // 老 ACP 只有数量，主会话给附件 id 数组（ChatView 自己映射）。imageIds 只在
+    // ACP 侧出现——排队过的提问开跑时补进对话，就靠它显示原图而不是「📷 ×1」。
+    const ids = Array.isArray(ev.imageIds) ? ev.imageIds : []
+    const imgs = ids.length ? ids.map(id => '/api/upload/' + id)
+      : (Array.isArray(ev.images) ? ev.images : [])
     const u = ctx.makeUser(ev.text || '', imgs, ev.images || 0)
     if (ev.turnId) u.turnId = ev.turnId
     // 队列面板模式下本端排队的提问也走这条（开跑时才进对话），来源要按 clientId
@@ -128,7 +131,8 @@ export function applyEvent(ev, ctx) {
       if (!u.remote) u.device = ev.device || ''
     } else if (ev.clientId && ev.clientId !== ctx.mine) {
       // 另一端排队的问题在本端也留个痕（它还没进历史接口，刷新前只有事件知道）。
-      const u2 = ctx.makeUser(ev.text || '', [])
+      const ids2 = Array.isArray(ev.imageIds) ? ev.imageIds : []
+      const u2 = ctx.makeUser(ev.text || '', ids2.length ? ids2.map(id => '/api/upload/' + id) : [])
       u2.turnId = ev.turnId || ''
       u2.remote = true
       u2.queued = true

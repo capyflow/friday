@@ -229,6 +229,19 @@ type Image struct {
 	ID   string // 上传 ID（记录进 thread 历史供前端回显；仅供内部传递）
 }
 
+// imageIDs 取这一轮的图片上传 ID 列表：事件里只给 ID（不给二进制），前端按
+// /api/upload/<id> 回显原图。排队项真开跑后补进对话的提问气泡靠它显示图片
+// ——此前只广播数量，排队过的提问只剩「📷 ×1」占位。
+func imageIDs(imgs []Image) []string {
+	out := make([]string, 0, len(imgs))
+	for _, im := range imgs {
+		if im.ID != "" {
+			out = append(out, im.ID)
+		}
+	}
+	return out
+}
+
 // TurnResult 是一轮对话的归集结果。
 type TurnResult struct {
 	Answer  string
@@ -2447,14 +2460,14 @@ func (m *Manager) enqueueTurn(ctx context.Context, id string, t *queuedTurn) (st
 		// 序号（前端拿它当订阅游标）。
 		t.announced = true
 		m.publish(acpSession(id), eventbus.TypeUserMessage, t.id, t.origin, map[string]any{
-			"text": t.text, "images": len(t.imgs),
+			"text": t.text, "images": len(t.imgs), "imageIds": imageIDs(t.imgs),
 		})
 		go m.dispatchTurn(id)
 		return statusRunning, position, nil
 	}
 	// 排队中：广播给两端——各自把这条标成「排队中 · 第 N 位」。
 	m.publish(acpSession(id), eventbus.TypeTurnQueued, t.id, t.origin, map[string]any{
-		"position": position, "text": t.text, "images": len(t.imgs),
+		"position": position, "text": t.text, "images": len(t.imgs), "imageIds": imageIDs(t.imgs),
 	})
 	// 再补一份队列快照：另一端的本地视图可能已经漏了别的项（它自己排过、
 	// 又撤过），快照是权威的那一份。
@@ -2510,7 +2523,7 @@ func (m *Manager) dispatchTurn(id string) {
 		// 提交时就广播过了，这里不重复。
 		if !t.announced {
 			m.publish(acpSession(id), eventbus.TypeUserMessage, t.id, t.origin, map[string]any{
-				"text": t.text, "images": len(t.imgs),
+				"text": t.text, "images": len(t.imgs), "imageIds": imageIDs(t.imgs),
 			})
 		}
 		rctx := t.ctx

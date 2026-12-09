@@ -128,6 +128,15 @@ describe('事件翻译', () => {
     expect(c.messages[0]).toMatchObject({ role: 'user', text: '排队的问题', turnId: 't1', remote: false })
   })
 
+  // 排队过的提问开跑时才补进对话：气泡必须带原图（此前只广播数量，只剩
+  // 「📷 ×1」占位）。imageIds 拼成内核的图片地址。
+  it('补进对话的提问带原图：imageIds 拼成 /api/upload 地址', () => {
+    const c = ctx({ queuePanel: true })
+    applyEvent({ type: 'user.message', turnId: 't1', clientId: 'me', text: '看图', images: 1, imageIds: ['u1'] }, c)
+    expect(c.messages).toHaveLength(1)
+    expect(c.messages[0].images).toEqual(['/api/upload/u1'])
+  })
+
   it('turn.canceled 把排队中的问题标成已取消', () => {
     const onCanceled = vi.fn()
     const c = ctx({ onCanceled })
