@@ -1226,6 +1226,15 @@ async function doRemoveThreads(ids) {
 }
 
 /* ---------- 滚动跟随（发送时与切会话时用） ---------- */
+// 「回到最新」悬浮钮：往回翻历史（不在底部）时浮现，点击平滑滚回最新一条
+// （Codex 风格圆钮，锚在输入区上方居中）。
+const chatAtBottom = ref(true)
+function onChatScroll() { chatAtBottom.value = nearBottom() }
+function jumpBottom() {
+  chatAtBottom.value = true
+  const el = scroller.value
+  if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
 function nearBottom() {
   const el = scroller.value
   return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
@@ -2061,7 +2070,7 @@ function previewImages(urls, at = 0) {
           <button v-if="curStatus.id === 'failed'" class="btn sm" type="button" @click="retryLast">重试</button>
         </div>
         <p v-if="STATE_HINT[current.state]" class="ag-hint">{{ STATE_HINT[current.state] }}</p>
-        <div ref="scroller" class="ag-scroller">
+        <div ref="scroller" class="ag-scroller" @scroll="onChatScroll">
           <div id="msgList">
             <template v-for="(m, i) in messages" :key="i">
               <div v-if="m.role === 'note'" class="ag-note">{{ m.text }}</div>
@@ -2134,6 +2143,11 @@ function previewImages(urls, at = 0) {
           </div>
         </div>
         <div class="ag-foot" ref="footEl">
+          <button v-show="!chatAtBottom" class="jump-bottom" type="button"
+                  aria-label="滚动到最新" title="滚动到最新" @click="jumpBottom">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+          </button>
           <ChatComposer v-model="input" :placeholder="busy ? '正在回答，这条会排队…' : '给 ' + current.agent + ' 派活…'"
                         aria-label="智能体输入" :busy="busy" :queue-on="busy"
                         :send-label="busy ? '加入队列' : '发送'" :send-disabled="!canSend"

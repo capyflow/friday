@@ -584,6 +584,16 @@ html[data-theme="dark"] .suggest:hover {
   box-shadow: 0 8px 22px -10px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.10); }
 
 /* ---------- 底部输入区（Qoder 风 composer：带描边卡片，输入独占一行 + 底部工具条） ---------- */
+/* 「回到最新」悬浮钮：对话不在底部时浮现（Codex 风格圆钮），锚在输入区上方居中 */
+.jump-bottom {
+  position: absolute; top: -46px; left: 50%; transform: translateX(-50%);
+  width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border);
+  background: var(--card); color: var(--fg-2); display: grid; place-items: center;
+  cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.22); z-index: 6;
+  transition: background var(--tr), color var(--tr);
+}
+.jump-bottom:hover { background: var(--bg-muted); color: var(--fg); }
+
 #chatFoot { position: relative; padding: 8px 18px calc(12px + env(safe-area-inset-bottom)); }
 .inputbar { position: relative; max-width: 700px; margin: 0 auto;
             display: flex; flex-direction: column; gap: 2px;

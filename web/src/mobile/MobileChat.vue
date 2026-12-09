@@ -176,7 +176,17 @@ function atBottom() {
   const el = scroller.value
   return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 60
 }
-function noteStick() { stickOnKb = atBottom() }
+function noteStick() {
+  stickOnKb = atBottom()
+  mAtBottom.value = atBottom()
+}
+// 「回到最新」悬浮钮：往回翻历史时浮现（与桌面同款，Codex 风格圆钮）。
+const mAtBottom = ref(true)
+function jumpBottom() {
+  mAtBottom.value = true
+  const el = scroller.value
+  if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
 
 onMounted(() => {
   reload()
@@ -557,6 +567,11 @@ defineExpose({ load })
     </div>
 
     <div class="m-composer" ref="footEl">
+      <button v-show="!mAtBottom" class="jump-bottom" type="button"
+              aria-label="滚动到最新" title="滚动到最新" @click="jumpBottom">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+      </button>
       <!-- 等你的卡：就地处理，别让"小五在等审批"只写在别处 -->
       <div v-if="cards.length" class="m-approvals">
         <MobileApprovalCard v-for="it in cards" :key="it.id" :item="it" />

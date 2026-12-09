@@ -89,6 +89,14 @@ const placeholder = computed(() =>
   (mode.value ? MODE_TEXT[mode.value][1] : '和小五说点什么…'))
 
 /* ---------- 滚动 ---------- */
+// 「回到最新」悬浮钮：不在底部时浮现（与 WorkspaceView 同款，见那里注释）。
+const chatAtBottom = ref(true)
+function onChatScroll() { chatAtBottom.value = nearBottom() }
+function jumpBottom() {
+  chatAtBottom.value = true
+  const el = scroller.value
+  if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
 function nearBottom() {
   const el = scroller.value
   return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
@@ -901,7 +909,7 @@ async function clearContext() {
       </div>
     </div>
 
-    <div ref="scroller" id="chatScroller">
+    <div ref="scroller" id="chatScroller" @scroll="onChatScroll">
       <!-- 欢迎态（主会话还没内容） -->
       <div v-if="welcome" class="welcome">
         <div class="brand-mark welcome-logo"></div>
@@ -992,6 +1000,11 @@ async function clearContext() {
     </div>
 
     <div id="chatFoot" ref="footEl">
+      <button v-show="!chatAtBottom" class="jump-bottom" type="button"
+              aria-label="滚动到最新" title="滚动到最新" @click="jumpBottom">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+      </button>
       <ChatComposer ref="composerEl" v-model="input" :placeholder="placeholder" aria-label="聊天输入"
                     :busy="phase === 'streaming'" :disabled="clearing"
                     :send-label="sendLabel" :send-disabled="sendDisabled"
