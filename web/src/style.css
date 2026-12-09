@@ -672,6 +672,8 @@ html[data-theme="dark"] .perm-btn.pm-fullAccess { color: #F87171; }
 .ctx-btn.hot { color: var(--danger-fg, #B91C1C); }
 /* 模型 chip：与上下文 chip 同形，模型名可能很长，截断显示 */
 .model-btn .model-short { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 模型积分消耗系数（CodeBuddy 的 ×0.69 之类）：贴着模型名，弱化但可读 */
+.cap-cr { color: var(--faint-fg); font-variant-numeric: tabular-nums; }
 @media (max-width: 640px) { .model-btn .model-short { max-width: 64px; } }
 /* 能力加载中 chip：弱化色 + 呼吸，会话建好（或确认 agent 不报任何能力）即消失 */
 .cap-loading { color: var(--muted-fg); animation: cap-pulse 1.6s ease-in-out infinite; }
@@ -929,6 +931,8 @@ html[data-theme="dark"] .pop-item:hover { background: rgba(255,255,255,.06); }
 .pop-item .pl { flex: none; }
 .pop-item .pd { font-size: 12.5px; color: var(--faint-fg); margin-left: 2px;
                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 模型积分消耗系数（CodeBuddy 的 ×0.69 之类）：数字对齐，弱化但可读 */
+.pop-item .pd.cap-credits { color: var(--muted-fg); font-variant-numeric: tabular-nums; }
 .pop-item.selected { background: var(--accent-subtle); color: var(--accent-fg); }
 .pop-item.selected .pi { color: var(--accent); }
 html[data-theme="dark"] .pop-item.selected { background: rgba(110,168,242,.15); color: #B9D4F8; }

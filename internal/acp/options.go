@@ -7,6 +7,9 @@
 package acp
 
 import (
+	"regexp"
+	"strings"
+
 	acp "github.com/coder/acp-go-sdk"
 )
 
@@ -30,6 +33,28 @@ const (
 type SelectValue struct {
 	Value string `json:"value"`
 	Name  string `json:"name"`
+	// Credits 是该取值的积分消耗系数（只对模型有意义）。CodeBuddy 把每个模型的
+	// 系数放在取值自己的 `_meta.credits`（形如 "x0.29 credits"），这里归一成
+	// "×0.29" 直接给前端展示；agent 不报就是空串，前端据此不占位。
+	Credits string `json:"credits,omitempty"`
+}
+
+// creditsPattern 匹配 CodeBuddy 的系数写法（x0.29 credits / x1 credits）。
+var creditsPattern = regexp.MustCompile(`^x\s*([0-9]+(?:\.[0-9]+)?)\s+credits?$`)
+
+// creditsFromMeta 取 agent 声明的积分消耗系数并归一成短写法：
+// "x0.29 credits" → "×0.29"。格式不认识就原样保留——宁可多显示几个字，
+// 也不猜错数字（系数是影响花费的信息，显示错了比不显示更糟）。
+func creditsFromMeta(meta map[string]any) string {
+	raw, _ := meta["credits"].(string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if m := creditsPattern.FindStringSubmatch(raw); m != nil {
+		return "×" + m[1]
+	}
+	return raw
 }
 
 // Capability 是归一化后透出给管理接口的一项会话能力。agent 不支持的能力
@@ -82,13 +107,15 @@ func convertConfigOption(sel *acp.SessionConfigOptionSelect) (string, Capability
 	if g := sel.Options.Grouped; g != nil {
 		for _, grp := range *g {
 			for _, v := range grp.Options {
-				vals = append(vals, SelectValue{Value: string(v.Value), Name: grp.Name + " / " + v.Name})
+				vals = append(vals, SelectValue{Value: string(v.Value), Name: grp.Name + " / " + v.Name,
+					Credits: creditsFromMeta(v.Meta)})
 			}
 		}
 	}
 	if flat := sel.Options.Ungrouped; flat != nil {
 		for _, v := range *flat {
-			vals = append(vals, SelectValue{Value: string(v.Value), Name: v.Name})
+			vals = append(vals, SelectValue{Value: string(v.Value), Name: v.Name,
+				Credits: creditsFromMeta(v.Meta)})
 		}
 	}
 	cap := Capability{
@@ -126,7 +153,7 @@ func normalizeCapabilities(opts []acp.SessionConfigOption,
 	if !seen[CapKindModel] && models != nil && len(models.AvailableModels) > 0 {
 		vals := make([]SelectValue, 0, len(models.AvailableModels))
 		for _, m := range models.AvailableModels {
-			vals = append(vals, SelectValue{Value: string(m.Id), Name: m.Name})
+			vals = append(vals, SelectValue{Value: string(m.Id), Name: m.Name, Credits: creditsFromMeta(m.Meta)})
 		}
 		out = append(out, Capability{
 			ID:           CapKindModel,

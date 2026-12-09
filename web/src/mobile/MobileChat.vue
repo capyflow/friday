@@ -459,6 +459,9 @@ const CAP_LABEL = { model: '模型', thought_level: '思考强度', approval_mod
 const capLabel = cap => CAP_LABEL[cap.kind] || cap.name
 const capCurrentName = cap =>
   ((cap.values || []).find(v => v.value === cap.currentValue) || {}).name || cap.currentValue
+// 当前取值的积分消耗系数（CodeBuddy 的模型清单会带，形如 ×0.69）；没报就是空。
+const capCurrentCredits = cap =>
+  ((cap.values || []).find(v => v.value === cap.currentValue) || {}).credits || ''
 const openCap = computed(() => (caps.value || []).find(c => c.id === capSheet.value) || null)
 
 async function loadCaps() {
@@ -564,10 +567,11 @@ defineExpose({ load })
         <span v-if="capsLoading && !caps" class="m-cap-chip is-loading">配置加载中…</span>
         <button v-for="cap in (caps || [])" :key="cap.id" type="button" class="m-cap-chip"
                 :class="{ open: capSheet === cap.id }" :disabled="streaming || capBusy"
-                :aria-label="capLabel(cap) + '：' + capCurrentName(cap)"
+                :aria-label="capLabel(cap) + '：' + capCurrentName(cap) + (capCurrentCredits(cap) ? '（' + capCurrentCredits(cap) + '）' : '')"
                 @click="openCapSheet(cap)">
           <span class="m-cap-k">{{ capLabel(cap) }}</span>
           <span class="m-cap-v">{{ capCurrentName(cap) }}</span>
+          <span v-if="capCurrentCredits(cap)" class="m-cap-cr">{{ capCurrentCredits(cap) }}</span>
         </button>
       </div>
       <div v-if="attachments.length" class="m-attach-row">
@@ -605,7 +609,8 @@ defineExpose({ load })
                   :class="{ on: v.value === openCap.currentValue }" :disabled="streaming || capBusy"
                   @click="setCap(openCap, v.value)">
             <span class="m-opt-name">{{ v.name }}</span>
-            <span v-if="v.value !== v.name" class="m-opt-val">{{ v.value }}</span>
+            <span v-if="v.credits" class="m-opt-credit">{{ v.credits }}</span>
+            <span v-else-if="v.value !== v.name" class="m-opt-val">{{ v.value }}</span>
             <svg v-if="v.value === openCap.currentValue" class="m-opt-check" width="16" height="16"
                  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 6-11 11-5-5"/></svg>

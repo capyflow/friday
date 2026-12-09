@@ -283,7 +283,14 @@ function capNameById(id) { return id.startsWith('other:') ? '其他设置' : (CA
 function capCurrentName(cap) {
   return (cap.values || []).find(v => v.value === cap.currentValue)?.name || cap.currentValue
 }
-function capTitle(cap) { return capLabel(cap) + '：' + capCurrentName(cap) }
+// 当前取值的积分消耗系数（CodeBuddy 的模型清单会带，形如 ×0.69）；没报就是空。
+function capCurrentCredits(cap) {
+  return (cap.values || []).find(v => v.value === cap.currentValue)?.credits || ''
+}
+function capTitle(cap) {
+  const cr = capCurrentCredits(cap)
+  return capLabel(cap) + '：' + capCurrentName(cap) + (cr ? '（' + cr + '）' : '')
+}
 // kind → 图标路径（stroke 风格，currentColor；未知 kind 用滑块兜底）
 const CAP_ICON = {
   model: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
@@ -2174,6 +2181,7 @@ function previewImages(urls, at = 0) {
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" v-html="capIcon(cap.kind)"></svg>
                 <span class="ctx-short model-short">{{ capCurrentName(cap) }}</span>
+                <span v-if="capCurrentCredits(cap)" class="cap-cr">{{ capCurrentCredits(cap) }}</span>
               </button>
             </template>
           </ChatComposer>
@@ -2197,7 +2205,8 @@ function previewImages(urls, at = 0) {
                      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" v-html="capIcon(openCap.kind)"></svg>
               </span>
               <span class="pl">{{ v.name }}</span>
-              <span class="pd">{{ v.value }}</span>
+              <span v-if="v.credits" class="pd cap-credits">{{ v.credits }}</span>
+              <span v-else class="pd">{{ v.value }}</span>
             </button>
           </div>
           <!-- 上下文弹层：agent 自报的窗口水位，只读；ACP 无压缩/清除接口 -->
