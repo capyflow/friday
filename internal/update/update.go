@@ -266,6 +266,31 @@ func (e *Engine) Check(ctx context.Context, o CheckOptions) State {
 	return st
 }
 
+// OpenPlatform 按平台打开最新安装包的读取流，供浏览器直访时从内核同域下载。
+//
+// 不落盘也不校验：浏览器侧没有校验与安装能力，它拿到文件后交给系统安装器；
+// 壳的下载仍走 StartDownload（落盘 + sha256 校验 + 安装器）。返回资产元信息
+// 供响应头使用（文件名与大小）。
+func (e *Engine) OpenPlatform(ctx context.Context, platform string) (io.ReadCloser, Asset, error) {
+	var zero Asset
+	if e.sourceErr != nil {
+		return nil, zero, e.sourceErr
+	}
+	m, _, _, err := e.loadManifest(ctx, false)
+	if err != nil && m == nil {
+		return nil, zero, err
+	}
+	a, ok := m.Assets[platformKey(platform)]
+	if !ok {
+		return nil, zero, fmt.Errorf("最新版 %s 暂未提供当前平台的安装包", m.Version)
+	}
+	rc, err := e.provider.Open(ctx, a)
+	if err != nil {
+		return nil, zero, err
+	}
+	return rc, a, nil
+}
+
 // StartDownload 开始下载当前系统对应的安装包。重复调用在下载中或已完成时
 // 只返回快照，不会开第二个任务。
 func (e *Engine) StartDownload(ctx context.Context) (DownloadState, error) {

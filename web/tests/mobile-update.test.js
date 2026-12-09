@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
 }))
 
 vi.mock('../src/api.js', () => ({ api: state.api }))
+vi.mock('../src/auth.js', () => ({ getToken: () => 'test-token' }))
 vi.mock('../src/store.js', () => ({
   store: { loggedIn: true, username: 'me' },
   toast: vi.fn(),
@@ -82,7 +83,9 @@ describe('关于与更新（移动端）', () => {
     expect(checkCall[1]).not.toContain('version=') // 无壳：不报版本，内核按 unknownClient 处理
     const link = w.find('a.m-about-link')
     expect(link.exists()).toBe(true)
-    expect(link.attributes('href')).toBe(UPDATE_OK.asset.url)
+    // 浏览器下载走内核同域代理，不直接跳 GitHub（内嵌 WebView 会吞 target=_blank）
+    expect(link.attributes('href')).toBe('/api/update/apk?platform=android&token=test-token')
+    expect(link.attributes('target')).toBeUndefined()
     expect(w.text()).not.toContain('下载并安装')
   })
 

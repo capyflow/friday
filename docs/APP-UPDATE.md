@@ -202,6 +202,7 @@ android/build.sh v0.7.8
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/api/update?platform=macos\|android&version=0.7.7&refresh=1` | 检查更新，返回清单与下载状态 |
+| GET | `/api/update/apk?platform=android` | 内核同域下发安装包（浏览器直访下载用；`s.wrapMedia`，可带 `?token=`） |
 | POST | `/api/update/download` | 桌面端开始下载当前平台资产 |
 | DELETE | `/api/update/download` | 取消下载（可选，UI 不做也行） |
 
@@ -383,6 +384,9 @@ open "$BUNDLE"
   没有这段代码、写不了标记，但系统知道那是替换安装。新壳在拉起安装器前另写一个
   标记（`restart_after_update`），两个条件取或。
 - 老壳没有这个桥方法时，页面显示「下载 APK」链接（浏览器直接下载，手动安装）。
+  这个链接走内核的 `GET /api/update/apk?platform=android&token=…`（同域转发更新源
+  资产），不直接指向 GitHub：内嵌 WebView 会吞 `target=_blank`，境外域名在手机上
+  也可能连不上，点下去像没反应。
 
 ### 7.4 清单与权限
 
@@ -433,7 +437,8 @@ open "$BUNDLE"
     触发，由前端自己重连（2s/4s/8s，之后 15s 一遍，约 4.5 分钟），服务器一恢复，
     页面自己回到主界面，不用人管；
 - 下载失败/无权限时给可操作的文案（重试 / 去授权 / 浏览器下载）；
-- 浏览器访问时只显示「下载 APK」链接，并说明「浏览器里不能自动安装」。
+- 浏览器访问时只显示「下载 APK」链接，并说明「浏览器里不能自动安装」；下载走内核
+  同域代理（`/api/update/apk`），不从页面直接跳境外域名。
 
 两端共用 `web/src/update.js`（状态与请求），UI 各写各的皮肤。
 

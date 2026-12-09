@@ -7,6 +7,7 @@
 // 浏览器直访（无壳）降级：不比较版本、只给「下载 APK」链接。
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { api } from '../api.js'
+import { getToken } from '../auth.js'
 import { appVersion, canInstall, currentOrigin, installUpdate, onUpdateEvent, openInstallSettings } from './native.js'
 
 const emit = defineEmits(['close'])
@@ -99,8 +100,12 @@ function startInstall() {
   }
 }
 
+// 浏览器直访只能下载：走内核同域代理（/api/update/apk），不直接跳清单里的
+// GitHub 地址——内嵌 WebView 会吞 target=_blank，境外域名在手机上也可能连不上。
+// 同域 GET 带不了 Authorization 头，token 走查询参数（与附件下载同口径）。
 function downloadUrl() {
-  return state.value?.asset?.url || state.value?.notesUrl || ''
+  if (!state.value?.asset) return ''
+  return '/api/update/apk?platform=android&token=' + encodeURIComponent(getToken())
 }
 
 onBeforeUnmount(() => {
@@ -165,7 +170,7 @@ check()
           {{ downloading ? '下载中 ' + pct + '%' : installGranted ? '下载并安装' : '去授权后安装' }}
         </button>
         <a v-else-if="!app && downloadUrl()" class="m-btn primary m-about-link"
-           :href="downloadUrl()" target="_blank" rel="noopener">下载 APK（浏览器手动安装）</a>
+           :href="downloadUrl()" download>下载 APK（浏览器手动安装）</a>
         <button class="m-btn" type="button" @click="emit('close')">关闭</button>
       </div>
     </div>

@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"io"
+	"strconv"
 	"strings"
 
 	vhttp "github.com/capyflow/vortexv3/server/http"
@@ -25,6 +27,32 @@ func (s *Server) handleUpdate(ctx *vhttp.Context) error {
 		CacheOnly: q.Query("cached") == "1",
 	})
 	return ctx.JsonResponse(vhttp.Codes.Success, st)
+}
+
+// handleUpdateAPK 从内核直接下发当前平台的安装包（GET /api/update/apk）。
+//
+// 手机浏览器直访（无壳）时用它下载：同域、必通，不依赖 GitHub 可达性，也不用
+// target=_blank（内嵌 WebView 会吞新窗口）。只转发更新源里的资产、不落盘；
+// 校验与安装仍由壳负责（见 docs/APP-UPDATE.md §七）。
+func (s *Server) handleUpdateAPK(ctx *vhttp.Context) error {
+	if s.update == nil {
+		return ctx.JsonResponse(vhttp.Codes.Success, map[string]string{"error": "更新服务未启用"})
+	}
+	platform := strings.TrimSpace(ctx.GinContext().Query("platform"))
+	rc, a, err := s.update.OpenPlatform(ctx.Context(), platform)
+	if err != nil {
+		return ctx.JsonResponse(vhttp.Codes.InternalError, map[string]string{"error": err.Error()})
+	}
+	defer rc.Close()
+
+	h := ctx.GinContext().Writer.Header()
+	h.Set("Content-Type", "application/vnd.android.package-archive")
+	h.Set("Content-Disposition", `attachment; filename="`+a.Name+`"`)
+	if a.Size > 0 {
+		h.Set("Content-Length", strconv.FormatInt(a.Size, 10))
+	}
+	_, err = io.Copy(ctx.GinContext().Writer, rc)
+	return err
 }
 
 // handleUpdateDownload 下载当前系统对应的安装包（POST /api/update/download）。

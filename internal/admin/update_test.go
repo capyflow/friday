@@ -35,9 +35,10 @@ func updateManifest(t *testing.T, base string, payload []byte) []byte {
 			"darwin-aarch64": %s,
 			"linux-x86_64": %s,
 			"linux-aarch64": %s,
-			"windows-x86_64": %s
+			"windows-x86_64": %s,
+			"android": %s
 		}
-	}`, asset("darwin-aarch64"), asset("linux-x86_64"), asset("linux-aarch64"), asset("windows-x86_64"))
+	}`, asset("darwin-aarch64"), asset("linux-x86_64"), asset("linux-aarch64"), asset("windows-x86_64"), asset("android"))
 	return []byte(body)
 }
 
@@ -90,6 +91,36 @@ func TestUpdateRoutes(t *testing.T) {
 	}
 	if got.Body.Latest != "0.7.8" || got.Body.Asset == nil {
 		t.Fatalf("新版信息不完整: %s", r.Body)
+	}
+
+	// 浏览器直访：从内核同域下发 APK（不依赖清单里的境外地址）。
+	r = setupTestRequest(handler, "GET", "/api/update/apk?platform=android", nil, "127.0.0.1:1234", "localhost", "", token)
+	if r.Code != http.StatusOK {
+		t.Fatalf("下载 APK: %d %s", r.Code, r.Body)
+	}
+	if string(r.Body.Bytes()) != string(payload) {
+		t.Fatalf("APK 内容不对: %q", r.Body.Bytes())
+	}
+	if ct := r.Header().Get("Content-Type"); ct != "application/vnd.android.package-archive" {
+		t.Fatalf("Content-Type 不符: %q", ct)
+	}
+	if disp := r.Header().Get("Content-Disposition"); !strings.Contains(disp, "attachment") {
+		t.Fatalf("应带 attachment: %q", disp)
+	}
+
+	// 页面里的 <a href> 带不了 Authorization 头：token 走查询参数也要能下。
+	req := httptest.NewRequest("GET", "http://localhost/api/update/apk?platform=android&token="+token, nil)
+	req.RemoteAddr, req.Host = "127.0.0.1:1234", "localhost"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != string(payload) {
+		t.Fatalf("查询参数 token 下载失败: %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 无 token 的下载必须拒绝（走 wrapMedia：头与查询参数都认，缺了就不放行）。
+	r = setupTestRequest(handler, "GET", "/api/update/apk?platform=android", nil, "127.0.0.1:1234", "localhost", "", "")
+	if r.Code != http.StatusForbidden {
+		t.Fatalf("未登录下载应 403，实际 %d", r.Code)
 	}
 
 	r = setupTestRequest(handler, "POST", "/api/update/download", nil, "127.0.0.1:1234", "localhost", "", token)

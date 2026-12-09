@@ -589,6 +589,7 @@ func (s *Server) Handler() http.Handler {
 	if s.update != nil {
 		// 应用更新：检查/下载由内核统一做，安装动作在各自的壳（见 docs/APP-UPDATE.md）。
 		root.AddRouter([]string{http.MethodGet}, "/api/update", s.wrap(s.handleUpdate))
+		root.AddRouter([]string{http.MethodGet}, "/api/update/apk", s.wrapMedia(s.handleUpdateAPK))
 		root.AddRouter([]string{http.MethodPost}, "/api/update/download", s.wrap(s.handleUpdateDownload))
 	}
 	root.AddRouter([]string{http.MethodGet}, "/api/tasks", s.wrap(s.handleListTasks))
