@@ -1313,8 +1313,10 @@ describe('一轮进行中切换会话', () => {
     await flushPromises(); await flushPromises()
     // 提交照发：排队在服务端，不是本端攒着不发（一次运行、一次排队）
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    // 服务端回 202 + 位次：气泡标成「排队中 · 第 1 位」
-    expect(timeline()).toContain('排队中 · 第 1 位')
+    // 服务端回 202 + 位次：排队的提问**不进对话**（对话里只有正在跑的那条），
+    // 只在底部队列面板里等位次——开跑时才出现在时间线上。
+    expect(timeline()).not.toContain('排队中')
+    expect(timeline()).not.toContain('排队一')
     // 队列条来自服务端队列（turn.queued 广播）：两端同一份
     expect(wrapper.findAll('.qrow')).toHaveLength(1)
     expect(wrapper.get('.qtext').text()).toBe('排队一')

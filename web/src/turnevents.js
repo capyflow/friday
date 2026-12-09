@@ -68,9 +68,7 @@ export function applyEvent(ev, ctx) {
   const type = ev.type
 
   if (type === 'user.message') {
-    // 同一条已经有气泡了（自己发的乐观气泡，或排队时建的那条）：转正，不新建。
-    // 排队中的那条真开跑时走的就是这条路——把「排队中」标记撤掉，位次归零。
-    // 少了这一步，另一端会看到两条气泡（一条永远挂着「排队中」，一条重复的提问）。
+    // 同一条已经有气泡了（自己发的乐观气泡）：转正，不新建。
     const byTurn = ev.turnId
       ? ctx.messages.find(m => m.role === 'user' && m.turnId === ev.turnId)
       : null
@@ -85,13 +83,15 @@ export function applyEvent(ev, ctx) {
       return
     }
     // 自己发的消息已经有乐观气泡了，广播来的同一条不再显示一遍。
-    if (ev.clientId && ev.clientId === ctx.mine) return
+    // 队列面板模式例外：排队时本端没有留气泡（见 turn.queued），这一条开跑时的
+    // user.message 是它第一次进对话，必须补上——否则排队的提问永远不出现。
+    if (!ctx.queuePanel && ev.clientId && ev.clientId === ctx.mine) return
     // 投影里已经带着这一轮的提问（服务端把在途提问补进了视图）时不再添一条，
     // 只把来源标上。只认「没有 turnId 的最后一条用户气泡」——投影来的气泡不带
     // turnId，事件来的带；这样同一句话连着问两次也不会被前一条吞掉。
     const tail = lastUser(ctx)
     if (tail && !tail.turnId && tail.text === (ev.text || '')) {
-      tail.remote = true
+      tail.remote = !(ev.clientId && ev.clientId === ctx.mine)
       tail.device = ev.device || tail.device || ''
       // 排队中的那条真的开跑了：撤掉「排队中」标记（否则气泡会一直挂着）。
       tail.queued = false
@@ -104,7 +104,9 @@ export function applyEvent(ev, ctx) {
     const imgs = Array.isArray(ev.images) ? ev.images : []
     const u = ctx.makeUser(ev.text || '', imgs, ev.images || 0)
     if (ev.turnId) u.turnId = ev.turnId
-    u.remote = true
+    // 队列面板模式下本端排队的提问也走这条（开跑时才进对话），来源要按 clientId
+    // 判断，不能一律标成「来自另一端」。
+    u.remote = !(ev.clientId && ev.clientId === ctx.mine)
     u.device = ev.device || ''
     ctx.messages.push(u)
     if (ctx.onRemoteUser) ctx.onRemoteUser(u)
@@ -112,6 +114,10 @@ export function applyEvent(ev, ctx) {
   }
 
   if (type === 'turn.queued') {
+    // 队列面板模式：排队的提问不进对话，只在底部的队列面板里显示（面板自己
+    // 按 turn.queued / 队列快照维护）。等它真开跑时，user.message 会把它补进
+    // 对话——那才是「发出去」的时刻。
+    if (ctx.queuePanel) return
     // 有 turnId 才按轮次归属；ACP 侧排队时后端还不知道真正的 turnId（要等
     // 前端重发），只按文本找——找不到就在另一端留个「排队中」的痕。
     const u = ev.turnId ? userFor(ctx, ev.turnId, ev.text) : null

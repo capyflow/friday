@@ -117,6 +117,17 @@ describe('事件翻译', () => {
     expect(c.messages[0].position).toBe(2)
   })
 
+  // 会话页（WorkspaceView）有独立队列面板：排队的提问不进对话，开跑才补上。
+  it('队列面板模式：turn.queued 不往对话里放气泡，开跑时的 user.message 照常补上', () => {
+    const c = ctx({ queuePanel: true })
+    applyEvent({ type: 'turn.queued', turnId: 't1', text: '排队的问题', position: 1 }, c)
+    expect(c.messages).toHaveLength(0)
+    // 开跑：本端提交的那条也要出现（没有乐观气泡可转正）
+    applyEvent({ type: 'user.message', turnId: 't1', clientId: 'me', text: '排队的问题' }, c)
+    expect(c.messages).toHaveLength(1)
+    expect(c.messages[0]).toMatchObject({ role: 'user', text: '排队的问题', turnId: 't1', remote: false })
+  })
+
   it('turn.canceled 把排队中的问题标成已取消', () => {
     const onCanceled = vi.fn()
     const c = ctx({ onCanceled })

@@ -1464,6 +1464,9 @@ function threadEventCtx(tid) {
   return {
     messages: st.messages,
     mine: clientId,
+    // 会话页有独立的队列面板：排队的提问不进对话气泡，只在面板里等待位次，
+    // 真开跑时由 user.message 补进对话（见 turnevents.js 的 queuePanel）。
+    queuePanel: true,
     // 只造不 push：turnevents 的 botFor 负责挂上去（这里再 push 会渲染两份）。
     makeBot: () => reactive({ role: 'bot', text: '', streaming: true, paused: false, blocks: [], turn: null, round: 0, changes: null }),
     // imgCount 可能是图片数量（ACP 侧）或附件数组长度（主会话），两种都收下。
@@ -1648,8 +1651,11 @@ async function startTurn(owner, text, shots) {
       dropTyping(st)
       // 上一轮还在跑的话，它的「输入中」占位还归它管（别把它落在这儿）。
       if (prevTyping && st.messages.indexOf(prevTyping) >= 0) st.typing = prevTyping
-      userMsg.queued = true
-      userMsg.position = r.position || 1
+      // 排队的不留在对话里：只在底部队列面板（「N 条排队中」）里显示位次。
+      // 等它真开跑，事件流的 user.message 会把它作为正常提问补进对话——
+      // 那才是「发出去」的时刻。
+      const ui = st.messages.indexOf(userMsg)
+      if (ui >= 0) st.messages.splice(ui, 1)
       toast('这一轮正在跑，你的问题已排到队列第 ' + (r.position || 1) + ' 位')
     } else {
       st.turnId = r.turnId || ''
