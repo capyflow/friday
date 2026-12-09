@@ -12,9 +12,16 @@ createApp(MobileApp).mount('#root')
 // 离线壳：服务器不在线时，浏览器直连会甩一张 ERR_CONNECTION_REFUSED 报错页。
 // 这里的 SW 把页面壳缓存下来，断网后照样打得开，由前端渲染「服务器不在线」。
 // 作用域限定 /mobile——桌面端（/、/palette 等）不受影响。
-// 注册失败（不支持 SW、非安全上下文、文件不存在）一律忽略：不影响正常使用。
+//
+// 注册失败不影响正常使用，但要出声：最典型的失败是「证书未被信任」——那种情况下
+// 浏览器按非安全上下文处理，拒绝注册 SW，断网时就只剩浏览器自己的错误页。日志留
+// 下来，离线卡片也会据此提示（见 MobileApp.vue 的 noShell）。
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/mobile-sw.js', { scope: '/mobile' }).catch(() => {})
-  })
+  const register = () => {
+    navigator.serviceWorker.register('/mobile-sw.js', { scope: '/mobile' }).catch(err => {
+      console.warn('[mobile] 离线保护未启用，断网时只能看到浏览器错误页：', err && err.message || err)
+    })
+  }
+  if (document.readyState === 'complete') register()
+  else window.addEventListener('load', register)
 }

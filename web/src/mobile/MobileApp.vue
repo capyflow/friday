@@ -33,6 +33,7 @@ const filesOpen = ref(false) // 会话内「对话 ↔ 文件」切换
 const scanning = ref(false) // 扫码页开关（服务器不在线时换电脑用）
 const srvAddr = ref('') // 服务器地址输入框（host:port 形态）
 const offline = ref(false) // 上次探测是否失败（失败时离线卡片才允许换服务器）
+const noShell = ref(false) // 失败时页面没被离线壳接管：刷新只能看到浏览器错误页
 const menuOpen = ref(false) // 头部「⋯」菜单（检查更新 / 关于与更新 / 退出登录）
 const aboutOpen = ref(false) // 「关于与更新」弹层
 const updateOpen = ref(false) // 「检查更新」弹层（对齐桌面端的应用菜单项）
@@ -144,6 +145,9 @@ async function boot() {
   } catch (e) {
     offline.value = true
     bootErr.value = e.message || String(e)
+    // 没有 SW 接管（证书未被信任、或从未成功加载过页面）时，刷新/断网重进只能
+    // 看到浏览器自己的错误页——这句提示是给用户的一个说明，不是吓唬他。
+    noShell.value = !('serviceWorker' in navigator) || !navigator.serviceWorker.controller
     srvAddr.value = currentAddr() // 离线页的地址输入框初值：当前服务器
     // 离线卡片照旧立刻给出来（用户马上知道发生了什么），同时后台继续自己重连：
     // 服务器恢复后不用人管，页面自己回到主界面。
@@ -209,6 +213,8 @@ watch(tab, v => {
           <p class="m-offline-detail">{{ bootErr }}</p>
           <p class="m-offline-hint">请确认电脑上的 Friday 正在运行、手机与电脑连的是同一个 Wi-Fi，
             地址不对可以换一个或扫码重连。</p>
+          <p v-if="noShell" class="m-offline-hint">留意：这次连接没有离线保护
+            （浏览器未信任本机证书或还没成功打开过页面），此时刷新页面会看到浏览器自带的报错页。</p>
           <p v-if="retrying" class="m-offline-hint">正在自动重连服务器，恢复了会自己回到主界面。</p>
           <MobileServerField v-model="srvAddr" @scan="scanning = true" />
           <div class="m-offline-acts">
