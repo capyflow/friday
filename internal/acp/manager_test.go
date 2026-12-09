@@ -90,6 +90,10 @@ type fakeConn struct {
 type fakeAgent struct {
 	loadSession bool // initialize 里声明 loadSession 能力
 	loadOK      bool // session/load 成功？
+	// resume 让假 agent 声明并实现 session/resume（只恢复状态、不重放历史）；
+	// resumeOK=false 模拟 agent 认得这个方法但恢复失败（用例验证回退 load）。
+	resume    bool
+	resumeOK  bool
 	// resetOnSession=true 模拟"agent 不把选项存进会话"：每次 session/new、load
 	// 都把 configOptions / models 的当前值打回初始默认，等客户端重新设。
 	resetOnSession bool
@@ -125,6 +129,7 @@ type fakeAgent struct {
 	modelDefault string
 	newReq       map[string]any // 最近一次 session/new 的 params（查 cwd/additionalDirectories）
 	loadReq      map[string]any // 最近一次 session/load 的 params
+	resumeReq    map[string]any // 最近一次 session/resume 的 params
 	permReplies  []string       // client 对权限请求的回包原文（查 selected 的 optionId）
 	resolveCalls []string       // CodeBuddy resolveInterruption 的 params 原文
 
@@ -302,8 +307,15 @@ func (fc *fakeConn) run(r interface{ Read([]byte) (int, error) }) {
 		switch msg.Method {
 		case "initialize":
 			caps := map[string]any{"loadSession": f.loadSession}
+			sc := map[string]any{}
 			if f.extraRoots {
-				caps["sessionCapabilities"] = map[string]any{"additionalDirectories": map[string]any{}}
+				sc["additionalDirectories"] = map[string]any{}
+			}
+			if f.resume {
+				sc["resume"] = map[string]any{}
+			}
+			if len(sc) > 0 {
+				caps["sessionCapabilities"] = sc
 			}
 			am := f.authMethods
 			if am == nil {
@@ -353,6 +365,26 @@ func (fc *fakeConn) run(r interface{ Read([]byte) (int, error) }) {
 				resp["modes"] = f.modes
 			}
 			fc.w.respond(msg.ID, resp)
+		case "session/resume":
+			f.record(&f.resumeReq, msg.Params)
+			f.resetOptions()
+			if f.resumeOK {
+				// 规范里 resume 只恢复状态，不重放历史——这里也不发任何通知，
+				// 用例据此断言「打开长会话不会再触发通知洪水」。
+				resp := map[string]any{}
+				if f.configOptions != nil {
+					resp["configOptions"] = f.configOptions
+				}
+				if f.models != nil {
+					resp["models"] = f.models
+				}
+				if f.modes != nil {
+					resp["modes"] = f.modes
+				}
+				fc.w.respond(msg.ID, resp)
+			} else {
+				fc.w.respondErr(msg.ID, "session not found")
+			}
 		case "session/load":
 			f.record(&f.loadReq, msg.Params)
 			f.resetOptions()
@@ -605,6 +637,7 @@ func spawnFake(f *fakeAgent) func(config.AcpAgentConfig, string, time.Duration, 
 			return nil, err
 		}
 		p.loadSession = initRes.AgentCapabilities.LoadSession
+		p.resumeSession = initRes.AgentCapabilities.SessionCapabilities.Resume != nil
 		p.authMethods = initRes.AuthMethods
 		p.extraRoots = initRes.AgentCapabilities.SessionCapabilities.AdditionalDirectories != nil
 		go func() {
@@ -1011,6 +1044,72 @@ func TestDegradeResumeSkipsLoad(t *testing.T) {
 	}
 	if containsMethod(f.recorded(), "session/load") {
 		t.Fatal("degradeResume 应跳过 session/load")
+	}
+}
+
+// TestResumePreferredOverLoad：agent 同时声明 resume 与 load 时，重开会话必须
+// 走 resume（不重放历史）。mcode 0.8.x 的 load 回放量会撑爆 SDK 的通知队列
+// （1024）导致连接断开，这条用例守住「不会再退回去只走 load」。
+func TestResumePreferredOverLoad(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.IdleKillSeconds = 1
+	f := &fakeAgent{loadSession: true, loadOK: true, resume: true, resumeOK: true, promptScript: defaultScript}
+	m := newTestManager(t, &cfg, nil, f)
+	th := mustThread(t, m)
+	if _, err := m.Send(context.Background(), th.ID, "第一轮", nil, TurnHooks{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "空闲回收", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.live) == 0
+	})
+	if _, err := m.Send(context.Background(), th.ID, "第二轮", nil, TurnHooks{}); err != nil {
+		t.Fatal(err)
+	}
+	methods := f.recorded()
+	if !containsMethod(methods, "session/resume") {
+		t.Fatalf("应优先 session/resume: %v", methods)
+	}
+	if containsMethod(methods, "session/load") {
+		t.Fatalf("resume 可用时不应重放历史（session/load）: %v", methods)
+	}
+	got, _ := m.Get(th.ID)
+	if got.Degraded {
+		t.Fatal("resume 成功不应降级")
+	}
+	// 请求里必须带上是哪个会话，否则 resume 只是空转
+	if sid, _ := f.resumeReq["sessionId"].(string); sid == "" {
+		t.Fatalf("session/resume 应带 sessionId: %v", f.resumeReq)
+	}
+}
+
+// TestResumeFailureFallsBackToLoad：resume 认得但恢复失败时，继续走 load，
+// 不能直接判失败。
+func TestResumeFailureFallsBackToLoad(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.IdleKillSeconds = 1
+	f := &fakeAgent{loadSession: true, loadOK: true, resume: true, resumeOK: false, promptScript: defaultScript}
+	m := newTestManager(t, &cfg, nil, f)
+	th := mustThread(t, m)
+	if _, err := m.Send(context.Background(), th.ID, "第一轮", nil, TurnHooks{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, "空闲回收", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.live) == 0
+	})
+	if _, err := m.Send(context.Background(), th.ID, "第二轮", nil, TurnHooks{}); err != nil {
+		t.Fatal(err)
+	}
+	methods := f.recorded()
+	if !containsMethod(methods, "session/resume") || !containsMethod(methods, "session/load") {
+		t.Fatalf("resume 失败后应回退 session/load: %v", methods)
+	}
+	got, _ := m.Get(th.ID)
+	if got.Degraded {
+		t.Fatal("load 成功不应降级")
 	}
 }
 
@@ -1557,6 +1656,40 @@ func TestConfigOptionUpdateDuringTurn(t *testing.T) {
 	}
 	if c := findCap(caps, "model"); c == nil || c.CurrentValue != "builtin/b" {
 		t.Fatalf("config_options_update 应刷新缓存: %+v", caps)
+	}
+}
+
+// TestCapabilitiesCarryModelCredits：CodeBuddy 在每个模型取值上挂
+// `_meta.credits`（积分消耗系数），能力清单要原样带到前端，否则界面上没法展示。
+func TestCapabilitiesCarryModelCredits(t *testing.T) {
+	f := &fakeAgent{
+		configOptions: []map[string]any{{
+			"type": "select", "id": "model", "name": "Model", "currentValue": "glm-5.4",
+			"options": []map[string]any{
+				{"value": "glm-5.4", "name": "GLM-5.4", "description": "x0.69 credits",
+					"_meta": map[string]any{"credits": "x0.69 credits"}},
+				{"value": "hy4flash-free", "name": "Hy4 flash",
+					"_meta": map[string]any{"credits": "x0.00 credits"}},
+			},
+		}},
+		promptScript: defaultScript,
+	}
+	m := newTestManager(t, nil, nil, f)
+	th := mustThread(t, m)
+
+	caps, err := m.Capabilities(th.ID)
+	if err != nil {
+		t.Fatalf("Capabilities 失败: %v", err)
+	}
+	model := findCap(caps, "model")
+	if model == nil || len(model.Values) != 2 {
+		t.Fatalf("模型能力缺失: %+v", caps)
+	}
+	if got := model.Values[0].Credits; got != "×0.69" {
+		t.Fatalf("GLM-5.4 的系数 = %q, want ×0.69", got)
+	}
+	if got := model.Values[1].Credits; got != "×0.00" {
+		t.Fatalf("免费模型系数 = %q, want ×0.00", got)
 	}
 }
 

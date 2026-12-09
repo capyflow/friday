@@ -1516,9 +1516,15 @@ func (m *Manager) ensureLive(ctx context.Context, th *Thread, agentCfg config.Ac
 	return lv, degraded, nil
 }
 
-// ensureSession 保证该会话在连接里有可用的 ACP session：优先 session/load 重接
-// （N2：协议要求 agent 全量重放对话；重放事件此时没有接收轮次，由事件泵丢弃），
-// 失败或不可靠（DegradeResume / agent 未声明能力）则新开并报告降级。
+// ensureSession 保证该会话在连接里有可用的 ACP session：优先 session/resume
+// （只恢复状态、不重放历史），其次 session/load（N2：协议要求 agent 全量重放
+// 对话；重放事件此时没有接收轮次，由事件泵丢弃），都不可用或失败则新开并报告
+// 降级。
+//
+// 为什么 resume 要排在 load 前面：load 的重放是一大串 session/update，历史越长
+// 越多。mcode 0.8.x 实测一次 load 回放 2488 条/1.7s，而 ACP SDK 的通知队列硬上限
+// 1024，溢出就直接断开连接（`peer disconnected before response`），于是「打开
+// 会话」永远失败。resume 的报文只有个位数，天然避开这个瓶颈。
 func (m *Manager) ensureSession(ps *procState, th *Thread, lv *live, agentCfg config.AcpAgentConfig, hooks TurnHooks) (string, bool, error) {
 	proc := ps.proc
 	// 建会话单独给预算：skill 表大的 agent（opencode 1.18 实测光列命令就 9.3s）
@@ -1527,29 +1533,54 @@ func (m *Manager) ensureSession(ps *procState, th *Thread, lv *live, agentCfg co
 	budget := time.Duration(c.SessionSeconds(agentCfg)) * time.Second
 	// 扩展根 = 工作区里除主目录以外的目录；只在 agent 声明吃这个字段时下发。
 	extra := m.extraDirsFor(proc, th)
-	if th.SessionID != "" && proc.loadSession && !agentCfg.DegradeResume {
-		hooks.status("正在重接上次会话…")
-		lctx, lcancel := context.WithTimeout(context.Background(), budget)
-		lres, err := proc.conn.LoadSession(lctx, acp.LoadSessionRequest{
-			SessionId: acp.SessionId(th.SessionID), Cwd: proc.cwd, McpServers: m.mcpServersFor(c, agentCfg),
-			AdditionalDirectories: extra,
-		})
-		lcancel()
-		if err == nil {
-			lv.setOptions(lres.ConfigOptions)
-			lv.setModelState(lres.Models)
-			lv.setModeState(lres.Modes)
-			lv.sessionID = acp.SessionId(th.SessionID)
-			ps.setOwner(lv.sessionID, th.ID)
-			// 重接成功也把用户手动选过的能力按回去：agent 未必把这些存进会话。
-			// 注意顺序：这里的请求带 sessionId，必须先把 id 落到 lv 上再重放。
-			// 工作区默认档位先下发，手动选择随后覆盖它。
-			m.applyWorkspacePolicy(lv, th)
-			m.reapplyChoices(lv, th)
-			log.Printf("[智能体] %s thread %s 已重接会话 %s", th.Agent, th.ID, th.SessionID)
-			return th.SessionID, false, nil
+	if th.SessionID != "" && !agentCfg.DegradeResume {
+		if proc.resumeSession {
+			hooks.status("正在恢复上次会话…")
+			rctx, rcancel := context.WithTimeout(context.Background(), budget)
+			rres, err := proc.conn.ResumeSession(rctx, acp.ResumeSessionRequest{
+				SessionId: acp.SessionId(th.SessionID), Cwd: proc.cwd,
+				McpServers: m.mcpServersFor(c, agentCfg), AdditionalDirectories: extra,
+			})
+			rcancel()
+			if err == nil {
+				lv.setOptions(rres.ConfigOptions)
+				lv.setModelState(rres.Models)
+				lv.setModeState(rres.Modes)
+				lv.sessionID = acp.SessionId(th.SessionID)
+				ps.setOwner(lv.sessionID, th.ID)
+				// 恢复成功也把用户手动选过的能力按回去：agent 未必把这些存进会话。
+				// 顺序同重接：先把 id 落到 lv 上再重放。
+				m.applyWorkspacePolicy(lv, th)
+				m.reapplyChoices(lv, th)
+				log.Printf("[智能体] %s thread %s 已恢复会话 %s（未重放历史）", th.Agent, th.ID, th.SessionID)
+				return th.SessionID, false, nil
+			}
+			log.Printf("[智能体] %s thread %s 恢复会话失败（%v），尝试重接", th.Agent, th.ID, err)
 		}
-		log.Printf("[智能体] %s thread %s 重接会话失败（%v），新开会话", th.Agent, th.ID, err)
+		if proc.loadSession {
+			hooks.status("正在重接上次会话…")
+			lctx, lcancel := context.WithTimeout(context.Background(), budget)
+			lres, err := proc.conn.LoadSession(lctx, acp.LoadSessionRequest{
+				SessionId: acp.SessionId(th.SessionID), Cwd: proc.cwd, McpServers: m.mcpServersFor(c, agentCfg),
+				AdditionalDirectories: extra,
+			})
+			lcancel()
+			if err == nil {
+				lv.setOptions(lres.ConfigOptions)
+				lv.setModelState(lres.Models)
+				lv.setModeState(lres.Modes)
+				lv.sessionID = acp.SessionId(th.SessionID)
+				ps.setOwner(lv.sessionID, th.ID)
+				// 重接成功也把用户手动选过的能力按回去：agent 未必把这些存进会话。
+				// 注意顺序：这里的请求带 sessionId，必须先把 id 落到 lv 上再重放。
+				// 工作区默认档位先下发，手动选择随后覆盖它。
+				m.applyWorkspacePolicy(lv, th)
+				m.reapplyChoices(lv, th)
+				log.Printf("[智能体] %s thread %s 已重接会话 %s", th.Agent, th.ID, th.SessionID)
+				return th.SessionID, false, nil
+			}
+			log.Printf("[智能体] %s thread %s 重接会话失败（%v），新开会话", th.Agent, th.ID, err)
+		}
 	} else if th.SessionID != "" && agentCfg.DegradeResume {
 		log.Printf("[智能体] %s 标记为 resume 不可靠，跳过重接", th.Agent)
 	}

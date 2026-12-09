@@ -40,6 +40,13 @@ type agentProc struct {
 	conn        *acp.ClientSideConnection
 	events      chan acp.SessionNotification // bridge 出口（见 bridge.go 的线程纪律）
 	loadSession bool                         // agent 是否声明 loadSession 能力
+	// resumeSession 是 agent 是否声明 session/resume 能力。
+	// resume 只恢复会话状态、**不重放历史**；loadSession 要求 agent 把整段历史
+	// 当 session/update 回放一遍（ACP 规范）。对历史长的会话必须优先 resume：
+	// mcode 0.8.x 实测一次 load 回放 2488 条通知/1.7s，而 ACP SDK 的通知队列
+	// 硬上限 1024，溢出即断开连接，表现成 `peer disconnected before response`，
+	// 会话永远建不起来（见 docs/ACP-AGENTS.md C6 的邻居问题）。
+	resumeSession bool
 	// authMethods 是 initialize 响应里 agent 声明的认证方式（ACP 规范）。
 	// 设置页的认证面板靠它列出可选的登录方式（见 auth.go）。
 	authMethods []acp.AuthMethod
@@ -237,12 +244,13 @@ func spawnAgent(cfg config.AcpAgentConfig, cwd string, handshakeTimeout time.Dur
 		}
 	}
 	p.loadSession = initRes.AgentCapabilities.LoadSession
+	p.resumeSession = initRes.AgentCapabilities.SessionCapabilities.Resume != nil
 	p.authMethods = initRes.AuthMethods
 	// sessionCapabilities.additionalDirectories：'{}' 即表示吃这个字段（协议里
 	// 没有取值，声明本身是唯一信息）。多目录工作区靠它决定要不要传扩展根。
 	p.extraRoots = initRes.AgentCapabilities.SessionCapabilities.AdditionalDirectories != nil
-	log.Printf("[智能体] %s 已就绪（cwd=%s，loadSession=%v，additionalDirectories=%v）",
-		cfg.Name, cwd, p.loadSession, p.extraRoots)
+	log.Printf("[智能体] %s 已就绪（cwd=%s，loadSession=%v，resume=%v，additionalDirectories=%v）",
+		cfg.Name, cwd, p.loadSession, p.resumeSession, p.extraRoots)
 	return p, nil
 }
 

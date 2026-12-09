@@ -368,15 +368,15 @@ func TestTitleFromMessage(t *testing.T) {
 
 // codex 与 claude 风格的真实取值集合：词汇完全不同，映射表必须两边都讲得通。
 var codexModes = []SelectValue{
-	{"read-only", "Read Only"},
-	{"workspace-write", "Workspace Write"},
-	{"agent", "Auto review"},
-	{"agent-full-access", "Full access"},
+	{Value: "read-only", Name: "Read Only"},
+	{Value: "workspace-write", Name: "Workspace Write"},
+	{Value: "agent", Name: "Auto review"},
+	{Value: "agent-full-access", Name: "Full access"},
 }
 var claudeModes = []SelectValue{
-	{"default", "Default"},
-	{"acceptEdits", "Accept edits"},
-	{"plan", "Plan Mode"},
+	{Value: "default", Name: "Default"},
+	{Value: "acceptEdits", Name: "Accept edits"},
+	{Value: "plan", Name: "Plan Mode"},
 }
 
 func TestPickApprovalValue(t *testing.T) {
@@ -388,8 +388,8 @@ func TestPickApprovalValue(t *testing.T) {
 		wantKind  string
 		wantExact bool
 	}{
-		{"有 default 就是精确档", WorkspacePolicyAsk, []SelectValue{{"default", "默认"}, {"auto", "自动"}}, "default", "exact", true},
-		{"ask 直接命中", WorkspacePolicyAsk, []SelectValue{{"ask", "每次询问"}}, "ask", "exact", true},
+		{"有 default 就是精确档", WorkspacePolicyAsk, []SelectValue{{Value: "default", Name: "默认"}, {Value: "auto", Name: "自动"}}, "default", "exact", true},
+		{"ask 直接命中", WorkspacePolicyAsk, []SelectValue{{Value: "ask", Name: "每次询问"}}, "ask", "exact", true},
 		{"codex 的 ask 退到 workspace-write", WorkspacePolicyAsk, codexModes, "workspace-write", "limited", false},
 		{"codex 的 readonly 命中 read-only", WorkspacePolicyReadOnly, codexModes, "read-only", "readonly", true},
 		{"codex 的 auto 命中 full-access", WorkspacePolicyAuto, codexModes, "agent-full-access", "exact", true},
@@ -397,8 +397,8 @@ func TestPickApprovalValue(t *testing.T) {
 		{"claude 的 auto 没有全自动，退到 acceptEdits", WorkspacePolicyAuto, claudeModes, "acceptEdits", "auto-limited", false},
 		{"claude 的 readonly 命中 plan", WorkspacePolicyReadOnly, claudeModes, "plan", "readonly", true},
 		{"只有只读与全自动时，ask 宁可不下发也不碰这两档", WorkspacePolicyAsk,
-			[]SelectValue{{"read-only", "只读"}, {"agent-full-access", "全自动"}}, "", "", false},
-		{"没有可用取值", WorkspacePolicyAuto, []SelectValue{{"model", "模型"}}, "", "", false},
+			[]SelectValue{{Value: "read-only", Name: "只读"}, {Value: "agent-full-access", Name: "全自动"}}, "", "", false},
+		{"没有可用取值", WorkspacePolicyAuto, []SelectValue{{Value: "model", Name: "模型"}}, "", "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
