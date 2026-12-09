@@ -46,6 +46,11 @@ let loadGen = 0
 let unsub = null            // 事件订阅句柄
 const sinceSeq = ref(0)     // 投影覆盖到的事件序号：订阅从它之后开始（见 load）
 let myTurnId = ''           // 本端最近一次提交的 turnId：停止时按它精确操作
+// 事件流确认的「正在跑的那一轮」。另一端（桌面）发起的轮本端没提交过，
+// myTurnId 是空的；只有 turn.start 能告诉我们该停谁。与桌面 WorkspaceView
+// 的 runningTurnId 同一含义——否则手机点停止要么报 turnId 缺失，要么拿着
+// 已结束的旧 id 去停，后端只能回「没有可停的对话」。
+let runningTurnId = ''
 // 本端有没有排着队的问题：提交时另一端正在跑，后端把它排进**服务端队列**
 // （主会话与智能体线程都是），回 202 + status=queued + 位次。
 //
@@ -110,6 +115,11 @@ function localTail() {
 
 async function load() {
   const gen = ++loadGen
+  // 重拉/换会话时先把上一轮的 id 清掉：留着旧 turnId，点停止会被后端判定
+  // 「这一轮已经结束了（或不存在）」。若服务端确有活轮，下面的 replayLiveTurn
+  // 会用 turn.start 把 runningTurnId 补回来。
+  runningTurnId = ''
+  myTurnId = ''
   try {
     if (props.kind === 'main') {
       const r = await api('GET', '/api/chat/history?session=web')
@@ -207,8 +217,13 @@ function eventCtx() {
     makeBot: () => reactive({ role: 'bot', text: '', streaming: true, paused: false, blocks: [], turn: null, round: 0 }),
     makeUser: (text, images) => reactive({ role: 'user', text, images: images || [] }),
     // 另一端发起的轮次（重放或实时事件）：本端没提交过，靠 turn.start 把「正在回答」
-    // 补上——否则输入框照常可发、也没有停止按钮。
-    onStart: () => { streaming.value = true; queued.value = false },
+    // 补上——否则输入框照常可发、也没有停止按钮。turnId 一并记下，停止时才知
+    // 道该停哪一轮（改版后服务端按轮次精确停，不容许只给会话）。
+    onStart: (bot, ev2) => {
+      runningTurnId = (ev2 && ev2.turnId) || ''
+      streaming.value = true
+      queued.value = false
+    },
     onDelta: (bot, delta) => {
       if (bot) bot.rate = feedRate(bot, delta)
       if (typing.value) typing.value = ''
@@ -219,6 +234,8 @@ function eventCtx() {
     onPaused: info => {
       streaming.value = false
       typing.value = ''
+      runningTurnId = ''
+      myTurnId = ''
       let q = ''
       for (let i = messages.value.length - 1; i >= 0; i--) {
         if (messages.value[i].role === 'user') { q = messages.value[i].text; break }
@@ -231,16 +248,21 @@ function eventCtx() {
       // 归位，也不能把队列状态提前清掉（那一轮其实还在跑）。只认本端记着的
       // 当前轮。
       const ended = (ev2 && ev2.turnId) || ''
-      if (ended && myTurnId && ended !== myTurnId) return
+      const known = runningTurnId || myTurnId
+      if (ended && known && ended !== known) return
       streaming.value = false
       typing.value = ''
       queued.value = false
+      runningTurnId = ''
+      myTurnId = ''
       scrollBottom()
     },
     onError: (text, bot) => {
       streaming.value = false
       typing.value = ''
       queued.value = false
+      runningTurnId = ''
+      myTurnId = ''
       if (bot) {
         bot.streaming = false
         if (!bot.text) bot.text = text
@@ -251,6 +273,17 @@ function eventCtx() {
       scrollBottom()
     },
     onStatus: text => { typing.value = text || '' },
+    // 被取消的就是正在跑的那一轮时（另一端点了停止、或本端停止成功后服务端
+    // 回发 canceled），状态就地归位，别让停止按钮一直挂着。
+    onCanceled: turnId => {
+      if (!turnId || turnId === runningTurnId) {
+        runningTurnId = ''
+        myTurnId = ''
+        streaming.value = false
+        typing.value = ''
+      }
+      scrollBottom()
+    },
     onRemoteUser: () => scrollBottom(),
   }
 }
@@ -342,9 +375,17 @@ async function resume() {  if (!paused.value) return
 }
 
 async function stop() {
+  // 优先用事件流确认的「正在跑的那一轮」：另一端点发起的轮本端没提交过，
+  // 只有它能给出 turnId；本端刚提交、turn.start 还没到时退回本端提交的 id。
+  // 智能体线程也走同一条规则——以前这里传空 body，后端直接回 turnId 必填。
+  const turnId = runningTurnId || myTurnId
+  if (!turnId) {
+    toast('这个会话现在没有正在跑的轮次', true)
+    return
+  }
   try {
-    if (props.kind === 'main') await api('POST', '/api/chat/stop', { session: 'web', turnId: myTurnId })
-    else await api('POST', `/api/acp/threads/${props.thread.id}/stop`, {})
+    if (props.kind === 'main') await api('POST', '/api/chat/stop', { session: 'web', turnId })
+    else await api('POST', `/api/acp/threads/${props.thread.id}/stop`, { turnId })
   } catch (e) { toast('停止失败：' + e.message, true) }
 }
 
