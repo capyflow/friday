@@ -286,6 +286,12 @@ html[data-theme="dark"] .m-btn.wait { color: #FBBF24; }
   padding: 6px 10px; border-bottom: 1px solid var(--border);
 }
 .m-thread-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 会话页头部的「⋯」菜单：锚在这颗按钮下面（全局 ⋯ 菜单锚在页面右上） */
+.m-thread-more { position: relative; flex: none; }
+.m-thread-menu { top: 34px; right: 0; }
+/* 交接弹层的智能体单选列表与说明 */
+.m-handoff-list { display: flex; flex-direction: column; gap: 2px; max-height: 46vh; overflow-y: auto; }
+.m-handoff-hint { font-size: 12px; line-height: 1.6; color: var(--muted-fg); }
 
 /* ---------- 对话 ---------- */
 .m-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }

@@ -40,6 +40,59 @@ const updateOpen = ref(false) // 「检查更新」弹层（对齐桌面端的�
 const desktopUpdateOpen = ref(false) // 「更新桌面端」弹层（手机远程更新电脑上的 Friday）
 const retrying = ref(false) // 正在自动重连（服务器还没就绪）
 
+// 会话页「⋯」菜单与交接弹层：桌面端入口在会话行「⋯」里，这里放在会话页头部。
+// 交接与上下文数据无关（minimax 不报上下文也要能交给别的 agent），所以不再挂在
+// 上下文里——两端统一由「交给其他智能体…」进入。
+const threadMenuOpen = ref(false)
+const handoffOpen = ref(false)
+const handoffLoading = ref(false)
+const handoffBusy = ref(false)
+const handoffAgents = ref([])
+const handoffAgent = ref('')
+
+async function openHandoff() {
+  threadMenuOpen.value = false
+  if (!openThread.value) return
+  handoffAgent.value = openThread.value.agent || ''
+  handoffOpen.value = true
+  handoffLoading.value = true
+  try {
+    // 智能体清单跟着会话列表接口一起下发（acp.agents），不另开接口。
+    const r = await api('GET', '/api/acp/threads')
+    const list = (r && r.acp && r.acp.agents) || []
+    handoffAgents.value = list.filter(a => a && a.name && a.enabled !== false)
+    if (!handoffAgents.value.some(a => a.name === handoffAgent.value)) {
+      handoffAgent.value = handoffAgents.value[0] ? handoffAgents.value[0].name : ''
+    }
+  } catch (e) {
+    handoffAgents.value = []
+    toast('读取智能体清单失败：' + e.message, true)
+  } finally {
+    handoffLoading.value = false
+  }
+}
+
+async function doHandoff() {
+  const t = openThread.value
+  if (!t || !handoffAgent.value || handoffBusy.value) return
+  handoffBusy.value = true
+  try {
+    const r = await api('POST', `/api/acp/threads/${t.id}/handoff`, { agent: handoffAgent.value })
+    handoffOpen.value = false
+    if (r && r.thread) {
+      // 直接切到新会话：标题/事件订阅都跟着 thread id 走（见 MobileChat 的 watch）。
+      openThread.value = r.thread
+      filesOpen.value = false
+      toast(r.thread.agent === t.agent ? '已新开续会话：交接摘要随下一轮发出'
+        : `已新开续会话并交给 ${r.thread.agent}：摘要随下一轮发出，模型与审批档位按工作区默认`)
+    }
+  } catch (e) {
+    toast('交接失败：' + e.message, true)
+  } finally {
+    handoffBusy.value = false
+  }
+}
+
 // 当前服务器的 host:port —— 地址输入框的初值。
 function currentAddr() {
   try {
@@ -276,6 +329,18 @@ watch(tab, v => {
               <button class="m-btn small" type="button" @click="filesOpen = !filesOpen">
                 {{ filesOpen ? '关文件' : '文件' }}
               </button>
+              <!-- 会话动作：交接（总结并新开给另一个 agent）。手机上放在会话页头部，
+                   与桌面端会话行「⋯」同一个入口，不塞进上下文弹层。 -->
+              <span class="m-thread-more" @click.stop>
+                <button class="m-ico-btn" type="button" aria-label="会话更多操作"
+                        :aria-expanded="threadMenuOpen" @click="threadMenuOpen = !threadMenuOpen">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
+                </button>
+                <div v-if="threadMenuOpen" class="m-menu m-thread-menu" role="menu">
+                  <button class="m-menu-item" type="button" role="menuitem" @click="openHandoff">交给其他智能体…</button>
+                </div>
+              </span>
+              <div v-if="threadMenuOpen" class="m-menu-mask" @click="threadMenuOpen = false"></div>
             </div>
             <MobileChat v-if="!filesOpen" kind="thread" :thread="openThread" />
             <MobileFiles v-else :thread="openThread" />
@@ -306,6 +371,35 @@ watch(tab, v => {
     </template>
 
     <!-- 扫码页（服务器不在线时换电脑用） -->
+    <!-- 交接：会话页「⋯」→交给其他智能体。与上下文数据无关，minimax 也能用；
+         原会话保留，新会话带交接摘要，换 agent 时模型与审批档位按工作区默认。 -->
+    <div v-if="handoffOpen" class="m-sheet-mask" @click.self="handoffOpen = false">
+      <div class="m-sheet" role="dialog" aria-label="交给其他智能体">
+        <div class="m-sheet-title">交给其他智能体<span class="m-sheet-note">{{ openThread ? openThread.agent : '' }}</span></div>
+        <div v-if="handoffLoading" class="m-handoff-hint">正在读取智能体清单…</div>
+        <div v-else class="m-handoff-list">
+          <button v-for="a in handoffAgents" :key="a.name" type="button" class="m-opt"
+                  :class="{ on: handoffAgent === a.name }" :disabled="handoffBusy"
+                  :aria-label="'交给 ' + a.name" @click="handoffAgent = a.name">
+            <span class="m-opt-name">{{ a.name }}</span>
+            <svg v-if="handoffAgent === a.name" class="m-opt-check" width="16" height="16"
+                 viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 6-11 11-5-5"/></svg>
+          </button>
+          <div v-if="!handoffAgents.length" class="m-handoff-hint">没有可用的智能体（设置 → 智能体里添加）</div>
+        </div>
+        <div class="m-handoff-hint">
+          原会话保留不动，新会话带着交接摘要接着干，摘要随下一轮发出；换 agent 时模型与审批档位按工作区默认。
+        </div>
+        <div class="m-sheet-acts">
+          <button class="m-btn" type="button" @click="handoffOpen = false">取消</button>
+          <button class="m-btn primary" type="button" :disabled="handoffBusy || !handoffAgent" @click="doHandoff">
+            {{ handoffBusy ? '正在交接…' : '总结并新开' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <MobileScan v-if="scanning" @scanned="onScanned" @close="scanning = false" />
 
     <!-- 关于与更新（头部 ⋯ 菜单进入） -->

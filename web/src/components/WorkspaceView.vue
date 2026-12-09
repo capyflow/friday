@@ -346,7 +346,6 @@ function toggleCtx() {
   capOpen.value = ''
   ctxOpen.value = !ctxOpen.value
   if (ctxOpen.value) {
-    handoffAgent.value = current.value?.agent || '' // 每次打开都回到"交给原来那台"
     nextTick(() => { const el = document.getElementById('agCtxPopover'); if (el) popIn(el) })
   }
 }
@@ -357,23 +356,40 @@ function toggleCtx() {
 // 换人时后端不沿用（新会话回到工作区默认档）。
 const handoffBusy = ref(false)
 const handoffAgent = ref('')
-const handoffSwitching = computed(() =>
-  !!current.value && handoffAgent.value && handoffAgent.value !== current.value.agent)
-async function handoffSession() {
-  if (!currentId.value || busy.value || handoffBusy.value || !handoffAgent.value) return
-  const owner = currentId.value
-  const from = current.value?.agent || ''
+// 交接弹窗对应的会话（会话「⋯」菜单的入口）：'' = 没打开。上下文弹层里的交接
+// 仍然作用于当前打开的会话；agent 不报上下文时（minimax）chip 不出现，就走这里。
+const handoffFor = ref('')
+function openHandoffDlg(t) {
+  if (!t) return
+  closeThreadMenu()
+  handoffAgent.value = t.agent || ''
+  handoffFor.value = t.id
+}
+const handoffSwitching = computed(() => {
+  const owner = handoffFor.value || currentId.value
+  const th = threads.value.find(t => t.id === owner)
+  return !!th && !!handoffAgent.value && handoffAgent.value !== th.agent
+})
+async function handoffSession(ownerArg) {
+  const owner = ownerArg || currentId.value
+  if (!owner || handoffBusy.value || !handoffAgent.value) return
+  // 忙碌判定按「要交接的那条会话」算：别处正在跑不该挡住另一个空闲会话的交接。
+  const ost = states[owner]
+  if (ost && ost.phase === 'streaming') {
+    toast('这条会话还在回答，先等它结束或停下再交接', true)
+    return
+  }
+  const from = (threads.value.find(t => t.id === owner) || {}).agent || ''
   const target = handoffAgent.value
   handoffBusy.value = true
   ctxOpen.value = false
+  handoffFor.value = ''
   try {
     const r = await api('POST', `/api/acp/threads/${owner}/handoff`, { agent: target })
     await load()
-    if (r.thread?.id && currentId.value === owner) {
-      select(r.thread.id)
-      toast(target === from ? '已新开续会话：交接摘要随下一轮发出'
-        : `已新开续会话并交给 ${target}：摘要随下一轮发出，模型与审批档位按工作区默认`)
-    }
+    if (r.thread?.id && currentId.value === owner) select(r.thread.id)
+    toast(target === from ? '已新开续会话：交接摘要随下一轮发出'
+      : `已新开续会话并交给 ${target}：摘要随下一轮发出，模型与审批档位按工作区默认`)
   } catch (e) {
     toast('交接失败：' + e.message, true)
   } finally {
@@ -1920,6 +1936,10 @@ function previewImages(urls, at = 0) {
                     </button>
                     <div v-if="threadMenu === t.id" class="ws-menu pop-anim" role="menu">
                       <button role="menuitem" :aria-label="'重命名 ' + (t.title || '会话')" @click="startRenameThread(t)">重命名</button>
+                      <!-- 交接与上下文数据解耦：agent 不报上下文（minimax）时上下文 chip
+                           不出现，这里仍要能给别的 agent 开新会话。 -->
+                      <button role="menuitem" :aria-label="'把 ' + (t.title || '会话') + ' 交给其他智能体'"
+                              @click="openHandoffDlg(t)">交给其他智能体…</button>
                       <button role="menuitem" class="danger" :aria-label="'删除 ' + (t.title || '会话')"
                               @click="askRemoveThread(t)">删除会话</button>
                     </div>
@@ -2253,25 +2273,6 @@ function previewImages(urls, at = 0) {
             <div class="perm-foot pop-anim">
               数字来自 agent 的 usage_update，上下文由 agent 的会话自己管理；ACP 协议不提供压缩或清除，重开会话会丢历史。
             </div>
-            <div class="ctx-handoff pop-anim">
-              <div class="ctx-handoff-row">
-                <label class="meta" for="agHandoffAgent">交给</label>
-                <SelectBox id="agHandoffAgent" v-model="handoffAgent" :options="agentOptions"
-                           aria-label="交接目标智能体" compact />
-                <button type="button" class="btn sm" :disabled="busy || handoffBusy || !handoffAgent"
-                        @click="handoffSession">
-                  {{ handoffBusy ? '正在交接…' : '总结并新开' }}
-                </button>
-              </div>
-              <p class="meta">
-                <template v-if="handoffSwitching">
-                  换 {{ handoffAgent }} 接着干：摘要照样带过去，但模型与审批档位不沿用（各家用自己的取值），新会话按工作区默认档。
-                </template>
-                <template v-else>
-                  发给 agent 的是精简摘要，完整历史在各会话自己的记录文件（.friday/sessions/）里；旧会话保留，建议水位高时使用。
-                </template>
-              </p>
-            </div>
           </div>
         </div>
         </div><!-- /.ag-chat -->
@@ -2306,6 +2307,41 @@ function previewImages(urls, at = 0) {
               <button type="button" class="btn sm" aria-label="取消重命名" @click="closeRenameDialog">取消</button>
               <button type="button" class="btn sm primary" aria-label="确认重命名"
                       :disabled="rename.saving" @click="commitRenameThread">保存</button>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+  <!-- 交接：会话「⋯」→「交给其他智能体…」打开的弹窗。与上下文数据解耦——
+       agent 不报上下文（minimax）时上下文 chip 不出现，这里是稳定入口。 -->
+  <Teleport to="body">
+    <div v-if="handoffFor" class="dlg-mask" @click.self="handoffFor = ''">
+      <div class="dlg" role="dialog" aria-modal="true" aria-label="交给其他智能体"
+           @keydown.esc="handoffFor = ''">
+        <div class="dlg-form">
+          <header class="dlg-head">
+            <h3 class="dlg-title">交给其他智能体</h3>
+          </header>
+          <div class="dlg-body">
+            <label class="meta" for="handoffDlgAgent">交给</label>
+            <SelectBox id="handoffDlgAgent" v-model="handoffAgent" :options="agentOptions" aria-label="交接目标智能体" />
+            <p class="meta dlg-hint">
+              <template v-if="handoffSwitching">
+                换 {{ handoffAgent }} 接着干：摘要照样带过去，但模型与审批档位不沿用（各家用自己的取值），新会话按工作区默认档。
+              </template>
+              <template v-else>
+                原会话保留不动，新会话带着交接摘要接着干，摘要随下一轮发出。
+              </template>
+            </p>
+          </div>
+          <footer class="dlg-foot">
+            <div class="dlg-btns">
+              <button type="button" class="btn sm" aria-label="取消交接" @click="handoffFor = ''">取消</button>
+              <button type="button" class="btn sm primary" aria-label="总结并新开"
+                      :disabled="handoffBusy || !handoffAgent" @click="handoffSession(handoffFor)">
+                {{ handoffBusy ? '正在交接…' : '总结并新开' }}
+              </button>
             </div>
           </footer>
         </div>

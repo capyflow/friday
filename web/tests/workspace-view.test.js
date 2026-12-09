@@ -404,6 +404,13 @@ async function openThreadMenu(title) {
   await flushPromises()
   return wrapper.find('.ag-menu-wrap .ws-menu')
 }
+async function openHandoffDialog(title = '第一件事') {
+  const menu = await openThreadMenu(title)
+  await menu.get(`[aria-label="把 ${title} 交给其他智能体"]`).trigger('click')
+  await flushPromises()
+  return wrapper.get('[aria-label="交给其他智能体"]')
+}
+
 async function newSession(name) {
   await wrapper.get(`[aria-label="在 ${name} 新建会话"]`).trigger('click')
   await flushPromises()
@@ -609,21 +616,19 @@ describe('工作区页：两级栏与投影', () => {
     expect(chip.text()).toContain('40%')
     await chip.trigger('click')
     expect(wrapper.get('#agCtxPopover').text()).toContain('占用 12k / 窗口 30k tokens')
-    // 只读 + 一个“总结并新开”入口（带交接目标下拉）；没有压缩/清除
-    expect(wrapper.get('#agCtxPopover').text()).toContain('总结并新开')
-    // 没有压缩/清除这类动作键（协议不支持，只在说明文字里提到）
+    // 只读：交接入口统一收到会话「⋯」菜单里，上下文弹层不再有任何动作键
+    expect(wrapper.get('#agCtxPopover').text()).not.toContain('总结并新开')
     const acts = wrapper.findAll('#agCtxPopover button').map(b => b.text())
-    expect(acts.filter(t => /压缩|清除/.test(t))).toHaveLength(0)
-    expect(wrapper.findAll('#agCtxPopover button')).toHaveLength(2) // 下拉触发键 + 交接键
-    expect(wrapper.get('#agCtxPopover .selbox-trigger').text()).toContain('codex')
+    expect(acts.filter(t => /压缩|清除|总结|交接/.test(t))).toHaveLength(0)
+    expect(wrapper.findAll('#agCtxPopover button')).toHaveLength(0)
   })
 
-  it('上下文弹层里总结并新开：建续会话、选中并带交接说明', async () => {
+  // 交接入口只在会话「⋯」菜单里（上下文弹层不再做），agent 不报上下文也能用。
+  it('会话菜单里总结并新开：建续会话、选中并带交接说明', async () => {
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
-    // 弹层里第一个键现在是交接目标的下拉，按键文案找交接那颗
-    await wrapper.findAll('#agCtxPopover button').find(b => b.text() === '总结并新开').trigger('click')
+    const dlg = await openHandoffDialog('第一件事')
+    await dlg.findAll('button').find(b => b.text() === '总结并新开').trigger('click')
     await flushPromises()
     await flushPromises()
     expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/handoff', { agent: 'codex' })
@@ -1068,6 +1073,22 @@ describe('会话：在工作区里创建与删除', () => {
     await flushPromises()
     expect(wrapper.get('[aria-label="重命名会话"] [aria-label="会话标题"]').element.value).toBe('第一件事')
     expect(wrapper.find('.ag-menu-wrap .ws-menu').exists()).toBe(false) // 进编辑就收起菜单
+  })
+
+  // minimax 这类 agent 不上报上下文：上下文 chip 不渲染，交接入口必须在「⋯」里可达。
+  it('菜单里的「交给其他智能体」打开交接弹窗，确认后按会话 id 建续会话', async () => {
+    await show()
+    api.mockClear()
+    const menu = await openThreadMenu('第一件事')
+    await menu.get('[aria-label="把 第一件事 交给其他智能体"]').trigger('click')
+    await flushPromises()
+    const dlg = wrapper.get('[aria-label="交给其他智能体"]')
+    expect(dlg.text()).toContain('原会话保留不动')
+    // 菜单让位给弹窗
+    expect(wrapper.find('.ag-menu-wrap .ws-menu').exists()).toBe(false)
+    await dlg.get('[aria-label="总结并新开"]').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/handoff', { agent: 'codex' })
   })
 
   it('会话行「…」里删除先弹确认：取消不删，确认后才从工作区消失', async () => {
@@ -1986,17 +2007,19 @@ describe('工作区页：附件展示与预览', () => {
   it('总结并新开可以换 agent：下拉选谁就交给谁，并提示档位不沿用', async () => {
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
+    await openHandoffDialog('第一件事')
     // 打开交接目标下拉，挑 opencode
-    await wrapper.get('#agCtxPopover .selbox-trigger').trigger('click')
+    await wrapper.get('#handoffDlgAgent, [aria-label="交给其他智能体"] .selbox-trigger').trigger('click')
     await flushPromises()
     const opt = wrapper.findAll('.selbox-opt').find(o => o.text().includes('opencode'))
     await opt.trigger('click')
     await flushPromises()
+    // 选完会重渲染（下拉收起、说明文字切换）：旧 wrapper 引用会失效，重新取
+    const dlg = wrapper.get('[aria-label="交给其他智能体"]')
     // 换了人就说明白：模型/审批档位不沿用
-    expect(wrapper.get('#agCtxPopover p.meta').text()).toContain('不沿用')
+    expect(dlg.text()).toContain('不沿用')
 
-    await wrapper.findAll('#agCtxPopover button').find(b => b.text() === '总结并新开').trigger('click')
+    await dlg.findAll('button').find(b => b.text() === '总结并新开').trigger('click')
     await flushPromises()
     await flushPromises()
     expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/handoff', { agent: 'opencode' })
@@ -2009,8 +2032,8 @@ describe('工作区页：附件展示与预览', () => {
       { name: 'opencode', command: 'opencode', enabled: false }] }
     data.threads = [{ ...thread, contextUsed: 24000, contextSize: 30000 }]
     await show()
-    await wrapper.get('[aria-label="上下文使用情况"]').trigger('click')
-    await wrapper.get('#agCtxPopover .selbox-trigger').trigger('click')
+    const dlg = await openHandoffDialog('第一件事')
+    await dlg.get('.selbox-trigger').trigger('click')
     await flushPromises()
     const opt = wrapper.findAll('.selbox-opt').find(o => o.text().includes('opencode'))
     expect(opt.attributes('aria-disabled')).toBe('true') // 停用的列出来但选不中
