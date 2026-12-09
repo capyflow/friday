@@ -21,6 +21,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,6 +110,11 @@ type Thread struct {
 	Title     string    `json:"title"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
+	// ActiveAt 是「活跃时间」：最近一次用户提交新问题的时刻。会话列表按它倒序
+	// （同一时刻再按 CreatedAt 倒序）。为什么不用 UpdatedAt：它是末轮落盘时刻，
+	// 一轮跑几十分钟时列表要等收尾才动，而且改名/切换能力也会推到它——都不是
+	// 「用户刚问过」。旧投影没有这个字段，读取时退回 UpdatedAt / CreatedAt。
+	ActiveAt time.Time `json:"activeAt,omitempty"`
 	// SessionID 是 agent 侧会话 ID：空闲回收/Friday 重启后经 session/load 重接的凭据。
 	SessionID string  `json:"sessionId,omitempty"`
 	State     string  `json:"state"`
@@ -704,7 +710,30 @@ func (m *Manager) List() []Thread {
 		}
 		out = append(out, cp)
 	}
+	// 列表顺序是「最近提问的在前」：ActiveAt 倒序，同一刻按 CreatedAt 倒序
+	// （新建的会话更靠前）。旧投影缺 ActiveAt 时由 threadActiveAt 兜底，
+	// 不会因为升级后老数据没有这个字段就全部沉底。
+	sort.SliceStable(out, func(i, j int) bool {
+		ai, aj := threadActiveAt(&out[i]), threadActiveAt(&out[j])
+		if !ai.Equal(aj) {
+			return ai.After(aj)
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
 	return out
+}
+
+// threadActiveAt 返回排序与展示用的「活跃时间」：用户最近一次提问的时刻。
+// 老投影没有 ActiveAt 时退回 UpdatedAt（末轮落盘），再退回 CreatedAt——
+// 缺失字段不该被当成「从未活跃」。
+func threadActiveAt(th *Thread) time.Time {
+	if !th.ActiveAt.IsZero() {
+		return th.ActiveAt
+	}
+	if !th.UpdatedAt.IsZero() {
+		return th.UpdatedAt
+	}
+	return th.CreatedAt
 }
 
 // Get 返回单个 thread（含消息）。
@@ -2290,6 +2319,12 @@ func (m *Manager) Send(ctx context.Context, id, text string, imgs []Image, hooks
 	mu := m.threadLock(id)
 	mu.Lock()
 	defer mu.Unlock()
+	// 直接发送也是「用户刚提问」：列表排序按它把会话顶上去（与 SubmitTurn 同口径）。
+	m.mu.Lock()
+	if th := m.threads[id]; th != nil {
+		th.ActiveAt = time.Now()
+	}
+	m.mu.Unlock()
 	return m.sendTurn(ctx, id, newTurnID(), text, imgs, hooks, eventbus.Origin{})
 }
 
@@ -2382,6 +2417,11 @@ func (m *Manager) enqueueTurn(ctx context.Context, id string, t *queuedTurn) (st
 		return "", 0, fmt.Errorf("排队太长了（最多 %d 条），先等前面的跑完", queueMax)
 	}
 	position := q.push(t)
+	// 用户刚提问：活跃时间以这次提问为准（排队等待也算——用户要的是这条会话
+	// 立刻浮到列表上层，而不是等前面的轮次跑完）。
+	if th := m.threads[id]; th != nil {
+		th.ActiveAt = time.Now()
+	}
 	busy := m.threadBusyLocked(id)
 	start := !busy && !m.dispatching[id]
 	if start {

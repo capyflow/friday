@@ -460,9 +460,13 @@ const canSend = computed(() => !!input.value.trim() || pendingImages.value.lengt
 const stateLabel = { idle: '空闲', running: '对话中', interrupted: '已中断', orphaned: 'agent 已删除' }
 
 // 工作区 → 会话的两级栏。排序按主流 agent 工具的项目栏习惯：置顶优先，其余按
-// 组内最近活动（会话的最新 updatedAt，没有会话就用工作区自身时间）倒序；
-// 组内会话同样最近优先，默认只露出最近几条，多的收在「显示更多」里。
+// 组内最近活动（会话的活跃时间，没有会话就用工作区自身时间）倒序；组内会话同样
+// 最近优先，默认只露出最近几条，多的收在「显示更多」里。
 function ts(v) { return v || '' }
+// 活跃时间 = 用户最近一次提问的时刻（后端 Thread.ActiveAt）。旧数据没有这个字段
+// 时退回 updatedAt（末轮落盘），再退回 createdAt——不能把老会话当成「从未活跃」。
+// 同一活跃时刻按创建时间倒序（新建的更靠前），与后端 List() 的排序一致。
+function activeAt(t) { return ts(t.activeAt || t.updatedAt || t.createdAt) }
 // 头部速率：回答中用流式角标的实时值（滑动窗口按字符估算），空闲回落到会话
 // 平均（ΣOut/ΣMs，轮末才更新）。实时值只在真收到文本增量时有数——思考/工具
 // 调用期间是 0，此时回落到会话平均而不是整段消失（否则看起来"时有时无"）。
@@ -480,12 +484,13 @@ const headRate = computed(() => {
 function wsThreadsWithOrder(wsId) {
   return threads.value
     .filter(t => t.workspaceId === wsId)
-    .sort((a, b) => ts(b.updatedAt).localeCompare(ts(a.updatedAt)))
+    .sort((a, b) => ts(activeAt(b)).localeCompare(ts(activeAt(a))) ||
+                    ts(b.createdAt || '').localeCompare(ts(a.createdAt || '')))
 }
 function wsThreads(wsId) { return wsThreadsWithOrder(wsId) }
 function wsActivity(ws) {
   const latest = wsThreadsWithOrder(ws.id)[0]
-  return ts(latest?.updatedAt) || ts(ws.updatedAt) || ts(ws.createdAt)
+  return (latest && activeAt(latest)) || ts(ws.updatedAt) || ts(ws.createdAt)
 }
 function orderedWorkspaces() {
   return workspaces.value
@@ -504,7 +509,8 @@ function overflowCount(ws) { return Math.max(0, wsThreadsWithOrder(ws.id).length
 // 「最近更新」视图：跨工作区摊平，行上标出它属于哪个工作区
 const recentThreads = computed(() => threads.value
   .slice()
-  .sort((a, b) => ts(b.updatedAt).localeCompare(ts(a.updatedAt)))
+  .sort((a, b) => ts(activeAt(b)).localeCompare(ts(activeAt(a))) ||
+                  ts(b.createdAt || '').localeCompare(ts(a.createdAt || '')))
   .slice(0, 30))
 function wsName(id) { return workspaces.value.find(w => w.id === id)?.name || '（工作区已删除）' }
 function missingDirs(ws) { return ws.missingDirs || [] }
@@ -1791,7 +1797,7 @@ function previewImages(urls, at = 0) {
                 <span v-if="t.state === 'interrupted'" class="ag-state warn" title="上次会话被中断，继续发消息会重接上下文">已中断</span>
                 <span v-else-if="t.state === 'orphaned'" class="ag-state bad" title="绑定的 agent 已被删除，历史仍可查看">不可用</span>
               </span>
-              <span class="meta">{{ wsName(t.workspaceId) }} · {{ t.agent }}{{ ago(t.updatedAt) ? ' · ' + ago(t.updatedAt) : '' }}</span>
+              <span class="meta">{{ wsName(t.workspaceId) }} · {{ t.agent }}{{ ago(activeAt(t)) ? ' · ' + ago(activeAt(t)) : '' }}</span>
             </span>
             <SessionStatusBadge :status="statusFor(t)" />
             <span class="ag-del" role="button" :aria-label="'删除 ' + (t.title || '会话')"
@@ -1897,7 +1903,7 @@ function previewImages(urls, at = 0) {
                       <span v-else-if="t.state === 'orphaned'" class="ag-state bad" title="绑定的 agent 已被删除，历史仍可查看">不可用</span>
                     </span>
                     <!-- 行上不铺路径：agent + 多久之前动过（完整目录在会话头部与「编辑工作区」里看） -->
-                    <span class="meta">{{ t.agent }}{{ ago(t.updatedAt) ? ' · ' + ago(t.updatedAt) : '' }}</span>
+                    <span class="meta">{{ t.agent }}{{ ago(activeAt(t)) ? ' · ' + ago(activeAt(t)) : '' }}</span>
                   </span>
                   <SessionStatusBadge :status="statusFor(t)" />
                   <span v-if="!selActive(ws.id)" class="ag-menu-wrap" @click.stop>

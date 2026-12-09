@@ -108,15 +108,17 @@ const wsInfo = computed(() => {
   for (const t of threads.value) {
     const e = map[t.workspaceId] || (map[t.workspaceId] = { count: 0, latest: '' })
     e.count++
-    if (t.updatedAt > e.latest) e.latest = t.updatedAt
+    const at = activeAt(t)
+    if (at > e.latest) e.latest = at
   }
   return map
 })
 
-// 排序与桌面端 WorkspaceView 对齐：会话按最近活动倒序（接口给的是投影文件里的
-// 创建顺序，直接渲染会让老会话永远沉在下面）；项目列表置顶优先、其余按组内
-// 最近活动倒序（没有会话的项目退回工作区自身时间）。
+// 排序与桌面端 WorkspaceView 对齐：会话按最近活跃倒序（接口顺序不可依赖），
+// 活跃时间取用户最近一次提问的时刻（Thread.ActiveAt），同一刻按创建时间倒序；
+// 项目列表置顶优先、其余按组内最近活动倒序（没有会话的项目退回工作区自身时间）。
 function ts(v) { return v || '' }
+function activeAt(t) { return ts(t.activeAt || t.updatedAt || t.createdAt) }
 function wsActivity(w) {
   return ts((wsInfo.value[w.id] || {}).latest) || ts(w.updatedAt) || ts(w.createdAt)
 }
@@ -126,7 +128,8 @@ const orderedWorkspaces = computed(() => workspaces.value.slice().sort((a, b) =>
 }))
 const wsThreads = computed(() => threads.value
   .filter(t => currentWs.value && t.workspaceId === currentWs.value.id)
-  .sort((a, b) => ts(b.updatedAt).localeCompare(ts(a.updatedAt))))
+  .sort((a, b) => ts(activeAt(b)).localeCompare(ts(activeAt(a))) ||
+                  ts(b.createdAt || '').localeCompare(ts(a.createdAt || ''))))
 
 function openWs(w) {
   currentWs.value = w
@@ -380,7 +383,7 @@ defineExpose({ load })
         <button v-for="t in wsThreads" :key="t.id" type="button" class="m-row" @click="open(t)">
           <span class="m-row-main">
             <span class="m-row-title">{{ t.title || '未命名会话' }}</span>
-            <span class="m-row-sub">{{ t.agent }}<template v-if="t.updatedAt"> · {{ ago(t.updatedAt) }}前</template></span>
+            <span class="m-row-sub">{{ t.agent }}<template v-if="activeAt(t)"> · {{ ago(activeAt(t)) }}前</template></span>
           </span>
           <SessionStatusBadge :status="statusFor(t)" variant="mobile" />
           <span class="m-row-x" role="button" aria-label="删除会话" @click.stop="askDeleteThread(t)">×</span>

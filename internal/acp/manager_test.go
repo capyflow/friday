@@ -4500,3 +4500,58 @@ func TestContextLevelFallsBackToModelLimitWithoutEstimating(t *testing.T) {
 		t.Fatalf("本轮用量应为 10/5，实际 %+v", got.TurnUsage)
 	}
 }
+
+// TestListOrdersByActiveAtThenCreatedAt：列表按「用户最近一次提问」倒序；
+// 活跃时间相同（同一毫秒/同一刷新）时按创建时间倒序，新建的更靠前。
+func TestListOrdersByActiveAtThenCreatedAt(t *testing.T) {
+	cfg := testConfig(t)
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: defaultScript})
+	ws := mustWorkspace(t, m)
+	a := mustThreadIn(t, m, ws)
+	b := mustThreadIn(t, m, ws)
+
+	now := time.Now()
+	m.mu.Lock()
+	m.threads[a.ID].ActiveAt = now.Add(-time.Hour)
+	m.threads[a.ID].CreatedAt = now.Add(-2 * time.Hour)
+	m.threads[b.ID].ActiveAt = now.Add(-time.Hour)
+	m.threads[b.ID].CreatedAt = now.Add(-time.Hour)
+	m.mu.Unlock()
+
+	list := m.List()
+	if len(list) != 2 {
+		t.Fatalf("应有 2 个会话，实际 %d", len(list))
+	}
+	if list[0].ID != b.ID {
+		t.Fatalf("活跃时间相同应创建晚的在前，实际顺序 %s, %s", list[0].ID, list[1].ID)
+	}
+
+	// a 刚被提问（活跃时间更新）→ 立刻浮到最前，即便它创建得更早。
+	m.mu.Lock()
+	m.threads[a.ID].ActiveAt = now
+	m.mu.Unlock()
+	list = m.List()
+	if list[0].ID != a.ID {
+		t.Fatalf("刚提问的会话应排最前，实际顺序 %s, %s", list[0].ID, list[1].ID)
+	}
+}
+
+// TestSendRecordsActiveAt：用户发一次提问就把活跃时间推进（列表据此上浮），
+// 不等这一轮收尾的 updatedAt。
+func TestSendRecordsActiveAt(t *testing.T) {
+	cfg := testConfig(t)
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: defaultScript})
+	th := mustThread(t, m)
+
+	m.mu.Lock()
+	before := m.threads[th.ID].ActiveAt
+	m.mu.Unlock()
+
+	if _, err := m.Send(context.Background(), th.ID, "问一个问题", nil, TurnHooks{}); err != nil {
+		t.Fatalf("Send 失败: %v", err)
+	}
+	got, _ := m.Get(th.ID)
+	if got.ActiveAt.IsZero() || !got.ActiveAt.After(before) {
+		t.Fatalf("提问后应记录活跃时间，before=%v after=%v", before, got.ActiveAt)
+	}
+}
