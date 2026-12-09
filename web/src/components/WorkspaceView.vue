@@ -482,7 +482,13 @@ function ts(v) { return v || '' }
 // 活跃时间 = 用户最近一次提问的时刻（后端 Thread.ActiveAt）。旧数据没有这个字段
 // 时退回 updatedAt（末轮落盘），再退回 createdAt——不能把老会话当成「从未活跃」。
 // 同一活跃时刻按创建时间倒序（新建的更靠前），与后端 List() 的排序一致。
-function activeAt(t) { return ts(t.activeAt || t.updatedAt || t.createdAt) }
+function activeAt(t) {
+  const a = t.activeAt || t.updatedAt || t.createdAt || ''
+  // 0.7.19~0.7.22 期间落盘过零值时间（0001-01-01）：Go 的 omitempty 对 time.Time
+  // 无效，旧投影里 102 条是这种值，直接拿去算「多久之前」就是「24665 个月」。
+  // 比 2000 早的都当缺失，退回 updatedAt / createdAt。
+  return String(a).slice(0, 4) >= '2000' ? a : (t.updatedAt || t.createdAt || '')
+}
 // 头部速率：回答中用流式角标的实时值（滑动窗口按字符估算），空闲回落到会话
 // 平均（ΣOut/ΣMs，轮末才更新）。实时值只在真收到文本增量时有数——思考/工具
 // 调用期间是 0，此时回落到会话平均而不是整段消失（否则看起来"时有时无"）。

@@ -118,7 +118,11 @@ const wsInfo = computed(() => {
 // 活跃时间取用户最近一次提问的时刻（Thread.ActiveAt），同一刻按创建时间倒序；
 // 项目列表置顶优先、其余按组内最近活动倒序（没有会话的项目退回工作区自身时间）。
 function ts(v) { return v || '' }
-function activeAt(t) { return ts(t.activeAt || t.updatedAt || t.createdAt) }
+function activeAt(t) {
+  const a = t.activeAt || t.updatedAt || t.createdAt || ''
+  // 零值时间（0001-01-01）当缺失：见 WorkspaceView 的同名注释。
+  return String(a).slice(0, 4) >= '2000' ? a : (t.updatedAt || t.createdAt || '')
+}
 function wsActivity(w) {
   return ts((wsInfo.value[w.id] || {}).latest) || ts(w.updatedAt) || ts(w.createdAt)
 }
