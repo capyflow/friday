@@ -712,14 +712,23 @@ func main() {
 		// 事件总线注入管理后台：/api/events/stream 从这里读事件。
 		adminServer.SetBus(bus)
 		// TLS 局域网门（手机直连）：启用时证书落数据目录 tls/，监听 0.0.0.0:<tlsPort>。
-		if cfg.Admin.TLS.IsEnabled() {
-			adminServer.SetTLS(admin.TLSOptions{
-				Port:         cfg.Admin.TLS.Port,
-				Dir:          filepath.Join("tls"),
-				ExtraDomains: cfg.Admin.TLS.ExtraDomains,
-				ExtraIPs:     cfg.Admin.TLS.ExtraIPs,
-			})
+		// 参数无条件传进去（设置页的开关在运行期挂/摘门，需要知道端口与证书目录），
+		// 是否启用由 SetTLSEnabled 决定（来自 admin.tls.enabled，默认关）。
+		tlsCfg := cfg.Admin.TLS
+		if tlsCfg == nil {
+			tlsCfg = &config.TLSConfig{}
 		}
+		tlsPort := tlsCfg.Port
+		if tlsPort == 0 {
+			tlsPort = 45679
+		}
+		adminServer.SetTLS(admin.TLSOptions{
+			Port:         tlsPort,
+			Dir:          filepath.Join("tls"),
+			ExtraDomains: tlsCfg.ExtraDomains,
+			ExtraIPs:     tlsCfg.ExtraIPs,
+		})
+		adminServer.SetTLSEnabled(tlsCfg.IsEnabled())
 		if err := adminServer.Start(ctx); err != nil {
 			log.Fatalf("启动管理后台失败: %v", err)
 		}

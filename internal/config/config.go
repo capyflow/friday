@@ -1268,6 +1268,48 @@ func UpdateLanguage(path, language string) error {
 	return os.Rename(tmp, path)
 }
 
+// UpdateAdminTLS 热更新 config.yaml 里的 admin.tls.enabled（手机直连的局域网门）：
+// admin/tls 段不存在时按需创建，文件其余部分的注释与结构保留，原子写回。
+func UpdateAdminTLS(path string, enabled bool) error {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("读取配置失败: %w", err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("解析配置失败: %w", err)
+	}
+	if len(doc.Content) == 0 {
+		return fmt.Errorf("配置文件为空")
+	}
+	root := doc.Content[0]
+	adminNode := mappingValue(root, "admin")
+	if adminNode == nil || adminNode.Kind != yaml.MappingNode {
+		adminNode = &yaml.Node{Kind: yaml.MappingNode}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Value: "admin"}, adminNode)
+	}
+	tlsNode := mappingValue(adminNode, "tls")
+	if tlsNode == nil || tlsNode.Kind != yaml.MappingNode {
+		tlsNode = &yaml.Node{Kind: yaml.MappingNode}
+		adminNode.Content = append(adminNode.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Value: "tls"}, tlsNode)
+	}
+	setMappingBool(tlsNode, "enabled", enabled)
+
+	out, err := marshalNode(&doc)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("写入配置失败: %w", err)
+	}
+	return os.Rename(tmp, path)
+}
+
 // UpdatePersona 热更新 config.yaml 中的 persona 配置（active + 自定义预设列表）：
 // 以 yaml.Node 方式编辑（保留文件其余部分的注释与结构；persona 段不存在时追加），
 // 临时文件 + rename 原子写回。presets 允许为空（写空列表，表示清空自定义覆盖）。
@@ -1361,6 +1403,24 @@ func setMappingKey(mapping *yaml.Node, key, val string) {
 	mapping.Content = append(mapping.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Value: key},
 		&yaml.Node{Kind: yaml.ScalarNode, Value: val, Tag: "!!str"})
+}
+
+// setMappingBool 更新或新增映射中的布尔键（写 !!bool 标签，避免读回时
+// 因 !!str 无法反序列化成 bool 字段）。
+func setMappingBool(mapping *yaml.Node, key string, val bool) {
+	str := strconv.FormatBool(val)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			if len(mapping.Content[i+1].Content) == 0 { // 标量才直接改值
+				mapping.Content[i+1].Value = str
+				mapping.Content[i+1].Tag = "!!bool"
+			}
+			return
+		}
+	}
+	mapping.Content = append(mapping.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Value: str, Tag: "!!bool"})
 }
 
 // setMappingInt 更新或新增映射中的整数键（写 !!int 标签，避免读回时

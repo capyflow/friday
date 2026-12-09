@@ -14,10 +14,13 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/capyflow/friday/internal/config"
 
 	vhttp "github.com/capyflow/vortexv3/server/http"
 	"github.com/skip2/go-qrcode"
@@ -197,3 +200,71 @@ func (s *Server) handleCACert(ctx *vhttp.Context) error {
 
 // tlsReady 局域网门是否已就绪（Start 时挂载成功）。
 func (s *Server) tlsReady() bool { return s.tlsPort > 0 && len(s.caPEM) > 0 }
+
+// handleGetTLSGate 局域网门当前状态（设置页开关的初值）：enabled 是配置意图，
+// active 是门此刻是否真的在监听（证书初始化失败时两者会不一致）。
+func (s *Server) handleGetTLSGate(ctx *vhttp.Context) error {
+	s.tlsGateMu.Lock()
+	defer s.tlsGateMu.Unlock()
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
+		"enabled": s.tlsEnabled,
+		"active":  s.tlsListener != nil,
+		"port":    s.tlsPortOf(),
+	})
+}
+
+// handleSetTLSGate 切换局域网门：写回 config.yaml（admin.tls.enabled）并立即
+// 挂/摘门，不用重启内核。证书目录与额外 SAN 仍来自启动配置（admin.tls 的
+// port/extraDomains/extraIPs 改动仍需重启——它们只在启动时读）。
+func (s *Server) handleSetTLSGate(ctx *vhttp.Context) error {
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil || req.Enabled == nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": "请求体须为 {\"enabled\": true|false}"})
+	}
+	enabled := *req.Enabled
+	if s.configPath == "" {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": "配置路径未知，无法写回；请手动改 config.yaml 的 admin.tls.enabled"})
+	}
+	if err := config.UpdateAdminTLS(s.configPath, enabled); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	s.tlsGateMu.Lock()
+	defer s.tlsGateMu.Unlock()
+	s.tlsEnabled = enabled
+	var msg string
+	switch {
+	case enabled && s.tlsListener != nil:
+		msg = "局域网门已是开启状态"
+	case !enabled && s.tlsListener == nil:
+		msg = "局域网门已是关闭状态"
+	case enabled:
+		if err := s.startTLSGate(); err != nil {
+			return ctx.JsonResponse(vhttp.Codes.InternalError, map[string]string{
+				"error": "配置已写回，但挂门失败（重启内核后再试）：" + err.Error()})
+		}
+		msg = "局域网门已开启，手机现在可以扫码配对"
+	default:
+		s.stopTLSGate()
+		msg = "局域网门已关闭，手机直连不可用"
+	}
+	log.Printf("[TLS] %s（admin.tls.enabled=%v 已写回 config.yaml）", msg, enabled)
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{
+		"message": msg,
+		"enabled": s.tlsEnabled,
+		"active":  s.tlsListener != nil,
+		"port":    s.tlsPortOf(),
+	})
+}
+
+// tlsPortOf 门端口：挂着就是实际端口；没挂时用启动配置里的（显示用，可能为 0）。
+func (s *Server) tlsPortOf() int {
+	if s.tlsPort > 0 {
+		return s.tlsPort
+	}
+	if s.tls != nil {
+		return s.tls.Port
+	}
+	return 0
+}

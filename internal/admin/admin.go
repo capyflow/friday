@@ -275,7 +275,15 @@ type Server struct {
 	tlsExtraIPs     []string
 	tls             *TLSOptions
 	tlsListener     net.Listener
-	pairMu          sync.Mutex
+	httpServer      *http.Server // Start 建的 HTTP 服务：运行期挂门时同一个多路复用器
+	// tlsEnabled 是配置里 admin.tls.enabled 的当前值：Start 时据此挂门，
+	// 设置页的开关在运行期改它（改完写回 config.yaml）。
+	tlsEnabled bool
+	// baseCtx 是 Start 收到的内核生命周期 ctx：运行期动态挂门时，证书热加载
+	// 的巡检 goroutine 挂在它上（与启动时同生命周期）。
+	baseCtx        context.Context
+	tlsGateMu      sync.Mutex // 运行期挂/摘门的串行锁（Start 与设置页开关并发）
+	pairMu         sync.Mutex
 	pair            *pairState // 当前一次性配对码（内存单条，pair.go）
 }
 
@@ -333,7 +341,72 @@ type TLSOptions struct {
 // certWatchInterval 证书 SAN 巡检间隔：地址集变了就重签并热加载。
 const certWatchInterval = 30 * time.Second
 
-// SetTLS 设置局域网 HTTPS 门参数（Start 之前调用；不调 = 不启用）。
+// startTLSGate 挂上局域网 HTTPS 门（0.0.0.0:<port>）：启动时与设置页开关共用。
+// 证书走热加载器：地址集变了（换 Wi-Fi、Tailscale 上线）会自动重签，不必重启
+// 内核就能让手机用新地址连上（见 cert.go CertReloader）。
+func (s *Server) startTLSGate() error {
+	server := s.httpServer
+	if server == nil {
+		return fmt.Errorf("HTTP 服务尚未启动")
+	}
+	o := s.tls
+	reloader, err := NewCertReloader(o.Dir, o.ExtraDomains, o.ExtraIPs, certWatchInterval)
+	if err != nil {
+		return fmt.Errorf("证书初始化失败: %w", err)
+	}
+	caPEM, err := os.ReadFile(filepath.Join(o.Dir, "ca.crt"))
+	if err != nil {
+		return fmt.Errorf("读取 CA 证书失败: %w", err)
+	}
+	tlsCfg := &tls.Config{
+		GetCertificate: reloader.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+	}
+	tlsL, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", o.Port))
+	if err != nil {
+		return fmt.Errorf("监听 0.0.0.0:%d 失败: %w", o.Port, err)
+	}
+	s.caPEM = caPEM
+	s.tlsPort = o.Port
+	s.certReloader = reloader
+	s.leafFP = reloader.LeafFingerprint()
+	s.tlsListener = tls.NewListener(tlsL, tlsCfg)
+	go func() {
+		if err := server.Serve(s.tlsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[管理后台] HTTPS 服务退出: %v", err)
+		}
+	}()
+	watchCtx := s.baseCtx
+	if watchCtx == nil {
+		watchCtx = context.Background()
+	}
+	go reloader.Watch(watchCtx)
+	if ip := LANIPv4(); ip != "" {
+		log.Printf("[网页入口-局域网] https://%s:%d/mobile（手机首次连接先装 CA：/friday-ca.crt）", ip, o.Port)
+	}
+	for _, ep := range s.reachableEndpoints() {
+		log.Printf("[网页入口-%s] %s", ep.Kind, ep.URL)
+	}
+	return nil
+}
+
+// stopTLSGate 摘掉局域网 HTTPS 门：关监听即断流（Serve 会退出并记一条日志），
+// 配对与 CA 下载随之不可用；tlsPort/caPEM 清零让 /api/pair/info 如实报「未开启」。
+func (s *Server) stopTLSGate() {
+	if s.tlsListener != nil {
+		_ = s.tlsListener.Close()
+	}
+	s.tlsListener = nil
+	s.tlsPort = 0
+	s.caPEM = nil
+	s.leafFP = ""
+	s.certReloader = nil
+}
+
+// SetTLSEnabled 写入配置里 admin.tls.enabled 的当前值（Start 据此挂门）。
+func (s *Server) SetTLSEnabled(on bool) { s.tlsEnabled = on }
+
+// SetTLS 设置局域网 HTTPS 门参数（Start 之前调用；不调 = 运行期也没法挂门）。
 func (s *Server) SetTLS(o TLSOptions) {
 	s.tls = &o
 	s.tlsDir = o.Dir
@@ -620,6 +693,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	// 手机配对：桌面端（已登录）取码出二维码，手机扫码 redeem 换 JWT（pair.go）。
 	root.AddRouter([]string{http.MethodGet}, "/api/pair/info", s.wrap(s.handlePairInfo))
+	// 局域网门开关：设置页「手机连接」里切换 admin.tls.enabled（写回配置并运行期挂/摘门）。
+	root.AddRouter([]string{http.MethodGet}, "/api/pair/tls", s.wrap(s.handleGetTLSGate))
+	root.AddRouter([]string{http.MethodPost}, "/api/pair/tls", s.wrap(s.handleSetTLSGate))
 	root.AddRouter([]string{http.MethodPost}, "/api/pair/redeem", s.wrapPublic(s.handlePairRedeem))
 
 	var handler *gin.Engine
@@ -643,6 +719,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	server := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
+	s.httpServer = server
 	go func() {
 		if err := server.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("[管理后台] HTTP 服务退出: %v", err)
@@ -659,44 +736,10 @@ func (s *Server) Start(ctx context.Context) error {
 			_ = s.tlsListener.Close()
 		}
 	}()
-	if o := s.tls; o != nil {
-		// 证书走热加载器：地址集变了（换 Wi-Fi、Tailscale 上线）会自动重签，
-		// 不必重启内核就能让手机用新地址连上（见 cert.go CertReloader）。
-		reloader, err := NewCertReloader(o.Dir, o.ExtraDomains, o.ExtraIPs, certWatchInterval)
-		if err != nil {
-			log.Printf("[TLS] 局域网门证书初始化失败，手机直连不可用: %v", err)
-		} else {
-			caPEM, err := os.ReadFile(filepath.Join(o.Dir, "ca.crt"))
-			if err != nil {
-				log.Printf("[TLS] 读取 CA 证书失败，手机端无法安装信任: %v", err)
-			} else {
-				tlsCfg := &tls.Config{
-					GetCertificate: reloader.GetCertificate,
-					MinVersion:     tls.VersionTLS12,
-				}
-				tlsL, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", o.Port))
-				if err != nil {
-					log.Printf("[TLS] 局域网门监听 0.0.0.0:%d 失败: %v", o.Port, err)
-				} else {
-					s.caPEM = caPEM
-					s.tlsPort = o.Port
-					s.certReloader = reloader
-					s.leafFP = reloader.LeafFingerprint()
-					s.tlsListener = tls.NewListener(tlsL, tlsCfg)
-					go func() {
-						if err := server.Serve(s.tlsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-							log.Printf("[管理后台] HTTPS 服务退出: %v", err)
-						}
-					}()
-					go reloader.Watch(ctx)
-					if ip := LANIPv4(); ip != "" {
-						log.Printf("[网页入口-局域网] https://%s:%d/mobile（手机首次连接先装 CA：/friday-ca.crt）", ip, o.Port)
-					}
-					for _, ep := range s.reachableEndpoints() {
-						log.Printf("[网页入口-%s] %s", ep.Kind, ep.URL)
-					}
-				}
-			}
+	s.baseCtx = ctx
+	if o := s.tls; o != nil && s.tlsEnabled {
+		if err := s.startTLSGate(); err != nil {
+			log.Printf("[TLS] 局域网门启动失败，手机直连不可用: %v", err)
 		}
 	}
 	return nil
