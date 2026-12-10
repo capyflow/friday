@@ -517,9 +517,14 @@ html[data-theme="dark"] .copy-btn:hover { background: rgba(255,255,255,.08); col
                                 word-break: break-all; }
 
 /* 代码块右上角复制按钮（md.js codeCopy 包的 .md-code，点击委托在 TimelineBlocks）：
-   常显但淡化，悬停提亮；触屏没有 hover 也点得到。 */
-.chat-md .md-code { position: relative; }
-.chat-md .md-code pre { padding-right: 64px; } /* 给按钮让位，不压代码 */
+   常显但淡化，悬停提亮；触屏没有 hover 也点得到。
+   display: grid 不只是排版：WebKit（桌面 WKWebView / Safari）有一处布局 bug——流式渲染里
+   代码变长、pre 的横向滚动条出现后，滚动条占的高度（约 13px）不会传给祖先，代码块底部
+   会盖住下一段正文（261210 现场）。换成 grid 容器后 pre 的实际尺寸能正常参与外层布局，
+   绕开了出问题的路径；margin 挪到 .md-code 上，与原来的 6px 间距保持一致。Chrome 不受
+   影响。改回 block 前请先在 WKWebView 里验证长代码流式输出的场景。 */
+.chat-md .md-code { position: relative; display: grid; margin: 6px 0; }
+.chat-md .md-code pre { padding-right: 64px; margin: 0; } /* 给按钮让位，不压代码 */
 .chat-md .md-copy { position: absolute; top: 7px; right: 7px; z-index: 1;
   font-size: 11px; line-height: 1; padding: 4px 9px; border-radius: 6px;
   color: #B9B9C0; background: rgba(24,24,27,.85); border: 1px solid rgba(255,255,255,.14);
