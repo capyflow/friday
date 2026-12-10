@@ -13,6 +13,8 @@ package approval
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -163,6 +165,8 @@ type Queue struct {
 	// origin 把审批问询的 ctx 还原成来源（工作区会话 / 主对话）。为 nil 时一律
 	// 按主对话处理——只装配了队列、没接工作区反查的运行形态（测试）仍然可用。
 	origin OriginResolver
+	// autoDeny 在入队前否决某些来源的审批（无人值守会话）。为 nil 时不影响任何卡。
+	autoDeny AutoDenyGate
 }
 
 // New 创建审批队列。mode 非法时回退为 confirm（最保守）；allowlist 为 exec
@@ -194,6 +198,58 @@ func (q *Queue) SetOriginResolver(r OriginResolver) {
 	q.mu.Lock()
 	q.origin = r
 	q.mu.Unlock()
+}
+
+// AutoDenyGate 在入队前否决一张审批卡：返回非空理由即拒绝——卡不入队、不等待，
+// 调用方立刻拿到错误。
+//
+// 用途是无人值守的会话（会议室的参会者/裁判席位）：它们没人盯着屏幕点卡，而默认
+// 审批超时是 5 分钟，等下去只会把整场会议拖死。这类会话的写文件/执行命令应当直接
+// 拒绝，让 agent 自己看见"只读"而不是等一张永远没人点的卡。
+type AutoDenyGate func(Origin) string
+
+// SetAutoDenyGate 注入入队前的否决闸门（启动时调用一次）。返回非空理由即拒绝。
+func (q *Queue) SetAutoDenyGate(fn AutoDenyGate) {
+	q.mu.Lock()
+	q.autoDeny = fn
+	q.mu.Unlock()
+}
+
+// denyReason 取当前闸门对该来源的判定：非空即拒绝。与 originFrom 同纪律——
+// 回调在锁外执行，避免闸门实现（要反查 ACP 会话）与本队列的锁互相牵扯。
+func (q *Queue) denyReason(o Origin) string {
+	q.mu.Lock()
+	fn := q.autoDeny
+	q.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return fn(o)
+}
+
+// trimOneLine 压成一行并截断：审批摘要里常有换行与路径，日志只留一眼可辨的部分。
+func trimOneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && (s[cut]&0xc0) == 0x80 { // 不切坏 UTF-8
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+// ReadOnlyReason 回答"这个来源的会话允许写吗"：空串可以，非空即禁止并给出理由。
+//
+// 工具层在"编辑免审批"（acceptEdits / fullAccess）时也要先问这一句——免审批省掉
+// 的是"问人"，不是把写权限发给无人值守的会话（会议席位）。否则全局权限档位一放开，
+// 会议里内置 Friday 就能直接改用户仓库，而会议又跳过了轮前快照，改坏了没法还原。
+func (q *Queue) ReadOnlyReason(ctx context.Context) string {
+	if q == nil {
+		return ""
+	}
+	return q.denyReason(q.originFrom(ctx))
 }
 
 // originFrom 解析 ctx 的来源；没装配解析器时按主对话处理。
@@ -402,6 +458,13 @@ func (p *Pending) Cancel() { p.once.Do(func() { close(p.cancel) }) }
 // 返回 (是否批准, 是否"批准并记住", 错误)。ctx 只用于解析卡片来源。
 func (q *Queue) request(ctx context.Context, tool, summary, detail string, timeout time.Duration, respectMode bool) (allow bool, remember bool, err error) {
 	origin := q.originFrom(ctx)
+	// 无人值守会话（会议席位）先过闸门：卡不进队列，调用方立刻拿到拒绝。
+	// 放在模式判断之前——auto 模式本该直接放行，但"会议只读"是会议自己的
+	// 硬约束，不该被全局权限档位改口。
+	if reason := q.denyReason(origin); reason != "" {
+		log.Printf("[审批] 自动拒绝（%s）：%s %s", reason, tool, trimOneLine(summary, 120))
+		return false, false, fmt.Errorf("%w（%s）", ErrDenied, reason)
+	}
 	q.mu.Lock()
 	if respectMode && q.mode != ModeConfirm {
 		q.mu.Unlock()

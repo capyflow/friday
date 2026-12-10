@@ -62,6 +62,7 @@ import (
 	"github.com/capyflow/friday/internal/eventbus"
 	"github.com/capyflow/friday/internal/logx"
 	"github.com/capyflow/friday/internal/mcp"
+	"github.com/capyflow/friday/internal/meeting"
 	"github.com/capyflow/friday/internal/memory"
 	"github.com/capyflow/friday/internal/notification"
 	"github.com/capyflow/friday/internal/output"
@@ -508,6 +509,22 @@ func main() {
 		}
 		return approval.Origin{Source: approval.SourceACP}
 	})
+	// 会议席位无人值守：写文件/执行命令的审批卡不能进队列干等（默认 5 分钟才超时，
+	// 而会议发言超时只有几分钟，两个席位被拖住就整场失败）。外部 agent 走 ACP 的
+	// request_permission，acp.Manager 自己会拒绝；内置 Friday 的审批不经过协议请求，
+	// 只能在这一层按会话来源拦下来——否则"会议只读"对默认参会者（friday）不成立。
+	approver.SetAutoDenyGate(func(o approval.Origin) string {
+		if o.ThreadID == "" {
+			return ""
+		}
+		if th, ok := acpMgr.Get(o.ThreadID); ok && th.MeetingID != "" {
+			return "会议席位无人值守，会议只读"
+		}
+		return ""
+	})
+	// 同一份判定也要拦 exec_command：auto 档的白名单命令不经审批队列，只靠上面
+	// 那道闸门拦不住，会议席位在那里能跑任意白名单命令（会议是只读的）。
+	robotagent.SetUnattendedGuard(approver.ReadOnlyReason)
 	acpMgr.SetMemory(memStore) // 工作区首轮说明附带项目记忆速览
 	// 回复语言：外部 agent 没有 Friday 的系统提示词，语言规则得随 prompt 块
 	// 发过去（内置 agent 走同一个 Brain，规则已在系统提示词里）。注入取值函数
@@ -670,6 +687,13 @@ func main() {
 		// 会话事件总线：主会话（session=web）与 ACP 会话（session=acp:<id>）共用同一个实例，
 		// 前端一条 /api/events/stream 连接就能按 session 收到两边的事件（契约 docs/EVENTS-API.md）。
 		bus := eventbus.New(0, 0)
+		// 会议室：参会者与裁判都是工作区里的 ACP 会话，事件发到 meeting:<id>。
+		// 投影与 acp-threads.json 同目录，重启后 running 会议标为 interrupted。
+		meetingMgr := meeting.New(meeting.Options{
+			Runner: acpMgr,
+			Bus:    bus,
+			Path:   "meetings.json",
+		})
 		chat := web.New(brain, "uploads", cfg.PausedFile)
 		chat.SetBus(bus)
 		// 主会话失败也给一条系统提示：那一轮通常发生在用户切走之后，
@@ -699,6 +723,7 @@ func main() {
 			Approver:      approver,
 			Mcp:           mcpMgr,
 			Acp:           acpMgr,
+			Meeting:       meetingMgr,
 			Terminal:      termMgr,
 			HeartbeatFile: cfg.Heartbeat.File,
 			Notifications: notices,

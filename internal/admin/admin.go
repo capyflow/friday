@@ -161,6 +161,7 @@ import (
 	"github.com/capyflow/friday/internal/eventbus"
 	"github.com/capyflow/friday/internal/mcp"
 	"github.com/capyflow/friday/internal/memory"
+	"github.com/capyflow/friday/internal/meeting"
 	"github.com/capyflow/friday/internal/notification"
 	"github.com/capyflow/friday/internal/plan"
 	"github.com/capyflow/friday/internal/skill"
@@ -244,6 +245,7 @@ type Server struct {
 	approver      *approval.Queue          // 危险操作审批队列（可为 nil）
 	mcp           *mcp.Manager             // MCP 服务器管理器（可为 nil）
 	acp           *acp.Manager             // 智能体（ACP）管理器（可为 nil）
+	meeting       *meeting.Manager         // 会议室（可为 nil：不挂载 /api/meetings*）
 	bus           *eventbus.Bus            // 会话事件总线（可为 nil：未装配时不挂事件流）
 	terminal      *terminal.Manager        // 内置终端管理器（可为 nil：不挂载 /api/terminal*）
 	mcpUpdateMu   sync.Mutex
@@ -305,6 +307,8 @@ type Options struct {
 	Mcp         *mcp.Manager
 	// Acp 智能体管理器（可为 nil：不挂载 /api/acp*，侧栏入口由前端按配置隐藏）。
 	Acp *acp.Manager
+	// Meeting 会议室管理器（可为 nil：不挂载 /api/meetings*）。
+	Meeting *meeting.Manager
 	// Terminal 内置终端管理器（可为 nil：不挂载 /api/terminal*）。它只服务本机回环，
 	// 见 terminal.go 的硬闸说明。
 	Terminal      *terminal.Manager
@@ -462,6 +466,7 @@ func New(o Options) *Server {
 		approver:      o.Approver,
 		mcp:           o.Mcp,
 		acp:           o.Acp,
+		meeting:       o.Meeting,
 		terminal:      o.Terminal,
 		heartbeatFile: o.HeartbeatFile,
 		info:          o.Info,
@@ -630,6 +635,16 @@ func (s *Server) Handler() http.Handler {
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/dirs", s.wrap(s.handleAcpDirs))
 		// 工具门面状态与调用记录（设置页「工具门面」卡片）。
 		root.AddRouter([]string{http.MethodGet}, "/api/acp/facade", s.wrap(s.handleAcpFacadeStatus))
+	}
+	if s.meeting != nil {
+		// 会议室：议题 + 只读参会者 + 独立裁判；运行事件走 /api/events/stream
+		// 的 session=meeting:<id>（与主会话/ACP 共用一条总线）。
+		root.AddRouter([]string{http.MethodGet}, "/api/meetings", s.wrap(s.handleMeetingsList))
+		root.AddRouter([]string{http.MethodPost}, "/api/meetings", s.wrap(s.handleMeetingCreate))
+		root.AddRouter([]string{http.MethodGet}, "/api/meetings/:id", s.wrap(s.handleMeetingGet))
+		root.AddRouter([]string{http.MethodPost}, "/api/meetings/:id/start", s.wrap(s.handleMeetingStart))
+		root.AddRouter([]string{http.MethodPost}, "/api/meetings/:id/stop", s.wrap(s.handleMeetingStop))
+		root.AddRouter([]string{http.MethodDelete}, "/api/meetings/:id", s.wrap(s.handleMeetingDelete))
 	}
 	if s.terminal != nil {
 		// 终端要长连接：token 走 ?token=（浏览器 WebSocket 加不了请求头），

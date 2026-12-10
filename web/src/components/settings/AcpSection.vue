@@ -109,7 +109,7 @@ function shortTime(iso) {
 function blankAgent() {
   return { name: '', command: '', argsText: '', envText: '', workspace: '', open: false,
            enabled: true, handshakeTimeoutSeconds: 0, sessionTimeoutSeconds: 0,
-           authMethod: '', degradeResume: false, oneSessionPerProcess: 'auto', version: '', testing: false, facadeTools: [] }
+           authMethod: '', degradeResume: false, oneSessionPerProcess: 'auto', version: '', detectedVersion: '', testing: false, facadeTools: [] }
 }
 function toAgent(a) {
   return {
@@ -516,6 +516,8 @@ async function load() {
       sessionTimeoutSeconds: x.sessionTimeoutSeconds || 0,
       authMethod: x.authMethod || '',
       version: x.version || '',
+      // 后端探测的本机二进制实测版本：只在没有安装版本戳时有值，只读、不回传。
+      detectedVersion: x.detectedVersion || '',
       // 后端给的只读字段：这台 agent 的 npx 物化目录在哪儿（空 = 没物化或走本机二进制）。
       materializedPath: x.materializedPath || '',
       facadeTools: [...(x.allowedFacadeTools || [])],
@@ -598,6 +600,15 @@ function npxBytes() {
 }
 
 // 目录条目 → 已装 agent：目录条目的 template.name（或 id）就是清单里的 agent 名。
+// 目录收敛：默认只列「明确支持」的精选（后端 featured）+ 已在清单里的条目，
+// 其余折进「显示全部」。官方注册表有几十条没人验证过的 agent，全摊开会让人
+// 挑花眼，也容易点进根本没跑通的适配器（2026-12-10 收敛范围）。
+const showAllCatalog = ref(false)
+const catalogShown = computed(() => showAllCatalog.value
+  ? catalog.value
+  : catalog.value.filter(c => c.featured || c.registered))
+const catalogFolded = computed(() => catalog.value.length - catalogShown.value.length)
+
 const catalogByAgent = computed(() => {
   const m = {}
   for (const c of catalog.value || []) {
@@ -852,6 +863,7 @@ onMounted(load)
             <span class="acp-plate-ver">
               <template v-if="updatePair(a)">v{{ updatePair(a).from }} <span class="acp-arrow">→</span> <b>v{{ updatePair(a).to }}</b></template>
               <template v-else-if="a.version">v{{ a.version }}</template>
+              <template v-else-if="a.detectedVersion"><span class="acp-ver-detected" :title="'本机二进制实测版本（--version 读出），不是安装登记戳；二进制升级后自动变化'">v{{ a.detectedVersion }}<em class="acp-ver-probe">实测</em></span></template>
               <template v-else>版本未记录</template>
             </span>
           </button>
@@ -997,9 +1009,15 @@ onMounted(load)
       <div class="acp-catalog-tools">
         <button class="btn sm" type="button" :disabled="refreshing" @click="refreshCatalog">
           {{ refreshing ? '刷新中…' : '刷新官方目录' }}</button>
+        <button v-if="catalogFolded || showAllCatalog" class="btn sm" type="button"
+                @click="showAllCatalog = !showAllCatalog">
+          {{ showAllCatalog ? '只看精选' : `显示全部 ${catalog.length} 条` }}</button>
+        <span class="meta" v-if="!showAllCatalog && catalogFolded">
+          默认展示 {{ catalogShown.length }} 条（精选 + 已在清单），折起 {{ catalogFolded }} 条未接入的 agent
+        </span>
       </div>
       <div class="acp-catalog-grid">
-        <div v-for="c in catalog" :key="c.id" class="acp-cat-card">
+        <div v-for="c in catalogShown" :key="c.id" class="acp-cat-card">
           <div class="acp-cat-top">
             <b>{{ c.name }}<span v-if="c.version" class="acp-cat-ver"> v{{ c.version }}</span></b>
             <span v-if="c.supported === false" class="acp-cat-badge no">本平台无分发包</span>
@@ -1211,6 +1229,10 @@ onMounted(load)
                  background: rgba(127,127,127,.14); color: var(--muted-fg); }
 .acp-plate-ver { font-size: 12px; color: var(--muted-fg); font-variant-numeric: tabular-nums; }
 .acp-plate-ver b { color: var(--fg); }
+/* 实测版本：可真值但没经过安装流程（无版本戳），用一个小标区分，别让人误以为能点「更新」 */
+.acp-ver-detected { display: inline-flex; align-items: baseline; gap: 4px; }
+.acp-ver-probe { font-style: normal; font-size: 10px; padding: 0 4px; border-radius: 4px;
+                 border: 1px solid var(--border); color: var(--faint-fg); }
 .acp-arrow { color: var(--faint-fg); padding: 0 2px; }
 .acp-plate-latest { font-size: 11.5px; color: var(--faint-fg); }
 .acp-plate-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

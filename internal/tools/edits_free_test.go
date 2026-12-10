@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,5 +87,45 @@ func TestMcpEditEditsFree(t *testing.T) {
 	}
 	if len(q.Pending()) != 0 {
 		t.Fatalf("不应产生审批卡片: %+v", q.Pending())
+	}
+}
+
+// TestWriteFileRefusedForMeetingSeat 无人值守席位（会议参会者/裁判）在"编辑免审"下
+// 也不许写：免审批省掉的是"问人"，不是把写权限发给没人盯着屏幕的会话。会议又跳过了
+// 轮前快照，放开写就等于改坏了没法还原。
+func TestWriteFileRefusedForMeetingSeat(t *testing.T) {
+	dir := t.TempDir()
+	q := approval.New(string(approval.ModeConfirm), nil, 500*time.Millisecond)
+	q.SetEditsFree(true) // 模拟 acceptEdits / fullAccess
+	q.SetAutoDenyGate(func(o approval.Origin) string {
+		if o.ThreadID == "meeting-thread" {
+			return "会议席位无人值守，会议只读"
+		}
+		return ""
+	})
+	q.SetOriginResolver(func(context.Context) approval.Origin {
+		return approval.Origin{Source: approval.SourceACP, ThreadID: "meeting-thread"}
+	})
+
+	tool := &WriteFileTool{FileTools: FileTools{AllowDirs: []string{dir}}, Approver: q}
+	path := filepath.Join(dir, "a.txt")
+	if _, err := tool.Call(context.Background(), map[string]any{"path": path, "content": "hi"}); err == nil {
+		t.Fatal("会议席位的写入应被拒绝")
+	} else if !errors.Is(err, approval.ErrDenied) {
+		t.Fatalf("期望 ErrDenied，得到 %v", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("被拒绝的写入不该落盘")
+	}
+	if len(q.Pending()) != 0 {
+		t.Fatalf("不该产生审批卡: %+v", q.Pending())
+	}
+
+	// 非会议来源仍按免审直行。
+	q.SetOriginResolver(func(context.Context) approval.Origin {
+		return approval.Origin{Source: approval.SourceACP, ThreadID: "normal-thread"}
+	})
+	if _, err := tool.Call(context.Background(), map[string]any{"path": path, "content": "hi"}); err != nil {
+		t.Fatalf("普通会话应直行: %v", err)
 	}
 }

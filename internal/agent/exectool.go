@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +40,29 @@ const (
 	// execDefaultTimeout 模型没传 timeout 时的默认超时。
 	execDefaultTimeout = 30 * time.Second
 )
+
+// unattendedGuard 让装配方按 ctx 判断"这次调用属于无人值守会话"（会议席位）。
+// agent 包不认识 ACP，用注入的钩子避免反向依赖；返回非空理由即拒绝执行。
+// 与审批闸门共用同一份判定（装配时传 approval.Queue.ReadOnlyReason），否则
+// auto 档下白名单命令绕过审批队列，「会议只读」就只剩编辑类工具成立。
+var unattendedGuard atomic.Value // func(context.Context) string
+
+// SetUnattendedGuard 注入无人值守判定（启动时调用一次；nil 表示关闭）。
+func SetUnattendedGuard(fn func(context.Context) string) {
+	if fn == nil {
+		unattendedGuard = atomic.Value{}
+		return
+	}
+	unattendedGuard.Store(fn)
+}
+
+// unattendedReason 返回本次调用被拒的理由（空串表示可以执行）。
+func unattendedReason(ctx context.Context) string {
+	if fn, ok := unattendedGuard.Load().(func(context.Context) string); ok && fn != nil {
+		return fn(ctx)
+	}
+	return ""
+}
 
 // ExecCommandTool 执行 shell 命令。
 type ExecCommandTool struct {
@@ -138,6 +162,11 @@ func (t *ExecCommandTool) timeoutFor(args map[string]any) time.Duration {
 }
 
 func (t *ExecCommandTool) Call(ctx context.Context, args map[string]any) (string, error) {
+	if reason := unattendedReason(ctx); reason != "" {
+		// 无人值守会话（会议席位）连白名单命令也不执行：会议是只读的，而 auto 档
+		// 的放行发生在审批队列之前，只能在这里拦。
+		return "", fmt.Errorf("exec_command 被拒绝：%s", reason)
+	}
 	command, _ := args["command"].(string)
 	if strings.TrimSpace(command) == "" {
 		return "", fmt.Errorf("command 不能为空")

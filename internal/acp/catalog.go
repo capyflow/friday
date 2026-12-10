@@ -147,6 +147,26 @@ type CatalogView struct {
 	UpdateAvailable bool `json:"updateAvailable,omitempty"`
 	// Supported binary 分发是否覆盖当前平台（false 时禁用安装）。
 	Supported bool `json:"supported"`
+	// Featured 该条目在「明确支持」清单里。官方注册表有几十条没人验证过的
+	// agent，全摊在设置页只会让人挑花眼；默认只展示精选 + 已在清单里的，
+	// 其余折起来等真要用时再展开（2026-12-10 收敛范围）。名单见 featuredAgentIDs。
+	Featured bool `json:"featured"`
+}
+
+// featuredAgentIDs 是 Friday 明确支持的 agent 名单：我们真正跑过、验证过
+// 握手与工具调用的那几家。新增一家要先实测（initialize → session/new →
+// session/prompt 全通）再往这里加一行，别把没人验证过的条目塞进来。
+//
+// 没在名单里的不是「不能用」，只是默认不出现在设置页首屏：展开「显示全部」
+// 照样能装。维护成本最低的做法就是这张表——用到一家加一行。
+var featuredAgentIDs = map[string]bool{
+	"opencode":       true, // 原生 ACP，本机二进制
+	"codex":          true, // codex-acp 适配器
+	"claude-code":    true, // claude-code-acp（Claude Code）
+	"zcode":          true, // 智谱 ZCode，自带 adapter
+	"minimax-code":   true, // MiniMax Code（mcode acp）
+	"codebuddy-code": true, // 腾讯 CodeBuddy
+	"qoder":          true, // Qoder CLI
 }
 
 // Catalog 返回合并后的目录（内置精选在前，官方条目按注册表顺序跟随）。
@@ -172,6 +192,7 @@ func (m *Manager) Catalog(ctx context.Context, refresh bool) []CatalogView {
 			Source:       source,
 			Version:      e.Template.Version,
 			Supported:    true,
+			Featured:     featuredAgentIDs[e.ID],
 		}
 		if e.Check != "" {
 			if p, err := lookPathFn(e.Check); err == nil {

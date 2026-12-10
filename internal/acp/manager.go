@@ -113,6 +113,9 @@ type Thread struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspaceId,omitempty"`
 	Agent       string `json:"agent"`
+	// MeetingID 非空表示这条会话是某个会议的参会者/裁判席位：它不在工作区
+	// 列表里露出，轮前也不做改动快照（会议只读，不产生可还原的改动）。
+	MeetingID string `json:"meetingId,omitempty"`
 	// Cwd 是这个会话锚定的主目录（session/new 的 cwd）：创建时从工作区的目录里
 	// 选定，之后不可切换（D1 的纪律没变）；工作区后来增删的目录只影响扩展根。
 	Cwd       string    `json:"cwd"`
@@ -984,6 +987,27 @@ func (m *Manager) CreateSession(agentName, workspaceID, cwd, title string) (Thre
 	return *th, nil
 }
 
+// SetThreadMeeting 把会话标记为某场会议的席位（meetingID 为空则取消标记）。
+// 会议室用它把参会者/裁判会话与普通工作区会话区分开：列表不露出、轮前不拍快照、
+// 权限请求直接拒绝（会议无人值守，不能等审批卡）。
+func (m *Manager) SetThreadMeeting(id, meetingID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	th := m.threads[id]
+	if th == nil {
+		return fmt.Errorf("未找到 thread %s", id)
+	}
+	if th.MeetingID == meetingID {
+		return nil
+	}
+	th.MeetingID = meetingID
+	th.UpdatedAt = time.Now()
+	if err := m.saveLocked(); err != nil {
+		log.Printf("[智能体] 会议席位标记落盘失败: %v", err)
+	}
+	return nil
+}
+
 // inheritChoices 给新会话播种"上次用这台 agent 时的选择"：拿最近一条用过该 agent、
 // 且手动选过能力的会话（按 updatedAt 最新）那份 capChoices 抄一份。这份记录本来就
 // 存在投影里（每条会话自己那份），以前只是新建时给的是空表，于是每条新会话都要
@@ -1779,6 +1803,19 @@ func (m *Manager) ensureSession(ps *procState, th *Thread, lv *live, agentCfg co
 // 并按拒绝结算——卡面向的会话已不存在，留着只会得到一张对着死进程的卡。
 func (m *Manager) handlePermission(threadID, agentName string) permissionHook {
 	return func(_ context.Context, r acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+		// 会议席位无人值守：参会者只能读，写/执行请求直接拒绝，绝不入审批队列
+		// 干等（默认审批 5 分钟、ACP 侧 30 分钟，会把整场会议卡死）。
+		m.mu.Lock()
+		meeting := ""
+		if th := m.threads[threadID]; th != nil {
+			meeting = th.MeetingID
+		}
+		m.mu.Unlock()
+		if meeting != "" {
+			summary := permissionSummary(r)
+			log.Printf("[智能体] 会议 %s 的 %s 请求权限（自动拒绝）: %s", meeting, agentName, sanitizeLog(summary))
+			return respondPermission(r, false), nil
+		}
 		// title 缺失时从 _meta 的工具名与 rawInput 兜底（CodeBuddy 的 ACP
 		// 权限请求不填 title/kind，旧逻辑一律显示"未知操作"）。
 		summary := permissionSummary(r)
@@ -2857,11 +2894,17 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 
 	// 轮前快照：git 仓库用无侵入基线，非 git 目录退化为副本。快照失败不阻塞
 	// 本轮，只把“为什么不能还原”写进改动摘要（UI 明说，不假装成功）。
-	snap, snapErr := beginTurnSnapshot(th.Cwd, m.snapshotBase(), id, turnID)
-	if snapErr != nil {
-		log.Printf("[智能体] thread %s 轮前快照失败: %v", id, snapErr)
-	} else if m.workspaceBusy(th.Cwd) {
-		snap.meta.Note = joinNote(snap.meta.Note, "同一目录还有别的会话在跑，本次改动的归属可能混在一起")
+	// 会议席位跳过：会议只读，且同一目录可能被多个参会者轮流跑，快照既无意义
+	// 又会把大目录整份复制一遍。
+	var snap *turnSnapshot
+	var snapErr error
+	if th.MeetingID == "" {
+		snap, snapErr = beginTurnSnapshot(th.Cwd, m.snapshotBase(), id, turnID)
+		if snapErr != nil {
+			log.Printf("[智能体] thread %s 轮前快照失败: %v", id, snapErr)
+		} else if m.workspaceBusy(th.Cwd) {
+			snap.meta.Note = joinNote(snap.meta.Note, "同一目录还有别的会话在跑，本次改动的归属可能混在一起")
+		}
 	}
 
 	// turn 结束信号：pump 收尾与权限审批撤卡共用（权限钩子在 SDK 的请求

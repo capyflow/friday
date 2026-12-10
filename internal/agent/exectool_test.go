@@ -104,3 +104,22 @@ func TestExecEmptyCommandRejected(t *testing.T) {
 		t.Fatal("空命令应报错")
 	}
 }
+
+// 无人值守会话（会议席位）连白名单命令也不执行：auto 档的放行发生在审批队列之前，
+// 只能在这一层拦，否则「会议只读」在那档下对 exec 失效。
+func TestExecRejectsUnattendedSeat(t *testing.T) {
+	tool := NewExecCommandTool(30, scratchDir())
+	SetUnattendedGuard(func(context.Context) string { return "会议席位无人值守，会议只读" })
+	t.Cleanup(func() { SetUnattendedGuard(nil) })
+
+	_, err := tool.Call(context.Background(), map[string]any{"command": "echo hi"})
+	if err == nil || !strings.Contains(err.Error(), "会议只读") {
+		t.Fatalf("无人值守会话的命令应被拒绝，得到 %v", err)
+	}
+
+	SetUnattendedGuard(nil)
+	out, err := tool.Call(context.Background(), map[string]any{"command": "echo hi"})
+	if err != nil || !strings.Contains(out, "hi") {
+		t.Fatalf("普通会话应正常执行: %q %v", out, err)
+	}
+}

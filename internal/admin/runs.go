@@ -90,6 +90,9 @@ func (s *Server) handleRuns(ctx *vhttp.Context) error {
 			names[ws.ID] = ws.Name
 		}
 		for _, th := range s.acp.List() {
+			if th.MeetingID != "" {
+				continue // 会议席位归会议页，不进工作区运行看板
+			}
 			if th.State != acp.StateRunning && th.State != acp.StateInterrupted {
 				continue
 			}

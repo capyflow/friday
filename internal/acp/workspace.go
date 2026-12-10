@@ -28,6 +28,9 @@ type Workspace struct {
 	Name      string    `json:"name"`
 	Dirs      []string  `json:"dirs"` // 绝对路径；第一个 = 主目录（新建会话时的默认 cwd）
 	Pinned    bool      `json:"pinned,omitempty"`
+	// Hidden 为真的工作区不在工作区列表里露出：会议室用它承载参会者会话，
+	// 这些会话由会议页自己展示，不该混进用户的工作区导航。
+	Hidden    bool      `json:"hidden,omitempty"`
 	Policy    string    `json:"policy,omitempty"` // ask | readonly | auto；空值按 ask
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
@@ -75,7 +78,7 @@ func (m *Manager) WorkspaceList() []WorkspaceListItem {
 	m.mu.Lock()
 	for _, id := range m.wsOrder {
 		ws := m.workspaces[id]
-		if ws == nil {
+		if ws == nil || ws.Hidden {
 			continue
 		}
 		item := WorkspaceListItem{Workspace: copyWorkspace(ws)}
@@ -217,6 +220,24 @@ func (m *Manager) SetPolicy(id, policy string) error {
 	ws.Policy, ws.UpdatedAt = policy, time.Now()
 	if err := m.saveLocked(); err != nil {
 		log.Printf("[智能体] 工作区审批档位落盘失败: %v", err)
+	}
+	return nil
+}
+
+// SetHidden 标记工作区是否从工作区列表里隐藏（会议室专用工作区用）。
+func (m *Manager) SetHidden(id string, hidden bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ws := m.workspaces[id]
+	if ws == nil {
+		return fmt.Errorf("未找到工作区 %s", id)
+	}
+	if ws.Hidden == hidden {
+		return nil
+	}
+	ws.Hidden, ws.UpdatedAt = hidden, time.Now()
+	if err := m.saveLocked(); err != nil {
+		log.Printf("[智能体] 工作区隐藏标记落盘失败: %v", err)
 	}
 	return nil
 }

@@ -8,6 +8,7 @@ import { auroraDrift, shellIn } from './anim.js'
 import LoginView from './components/LoginView.vue'
 import ChatView from './components/ChatView.vue'
 import WorkspaceView from './components/WorkspaceView.vue'
+import MeetingView from './components/MeetingView.vue'
 import TerminalView from './components/TerminalView.vue'
 import RunsView from './components/RunsView.vue'
 import AutoView from './components/AutoView.vue'
@@ -30,6 +31,7 @@ import { startRemoteUpdateWatch, stopRemoteUpdateWatch } from './remote-update.j
 const NAV = [
   { id: 'chat', icon: 'i-chat', label: '聊天', modes: ['life'] },
   { id: 'agent', icon: 'i-acp', label: '工作区', modes: ['work'] },
+  { id: 'meeting', icon: 'i-meeting', label: '会议室', modes: ['work'] },
   { id: 'terminal', icon: 'i-terminal', label: '终端', modes: ['work'] },
   { id: 'runs', icon: 'i-run', label: '运行', modes: ['life', 'work'] },
   { id: 'auto', icon: 'i-auto', label: '自动化', modes: ['life', 'work'] },
@@ -81,11 +83,14 @@ watch(() => store.loggedIn, ok => {
    别的导航也不卸载，进行中的 SSE、滚动位置与选中的会话都保留。
    导航 id 仍是 'agent'（设置页的「智能体」同一口径），只是展示名改成「工作区」。 */
 const workspaceReady = ref(false)
+// 会议室同样懒挂载、挂载后常驻：切走不卸载，SSE 订阅与当前议题都保留。
+const meetingReady = ref(false)
 // 终端页同样懒挂载、挂载后常驻：切走不卸载就不会断开 WebSocket，也不会把那条
 // shell 的进程组收掉（内核侧是按连接收尾的）。
 const terminalReady = ref(false)
 watch(() => store.view, v => {
   if (v === 'agent') workspaceReady.value = true
+  if (v === 'meeting') meetingReady.value = true
   if (v === 'terminal') terminalReady.value = true
 }, { immediate: true })
 
@@ -208,6 +213,7 @@ async function logout() {
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
     <symbol id="i-coin" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M9.5 9.5h4a1.75 1.75 0 0 1 0 3.5h-3a1.75 1.75 0 0 0 0 3.5h4"/></symbol>
     <symbol id="i-acp" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 17h6"/></symbol>
+    <symbol id="i-meeting" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="7" r="2"/><circle cx="7" cy="15" r="2"/><circle cx="17" cy="15" r="2"/><path d="M12 9v6M9 14h6"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
     <symbol id="i-skill" viewBox="0 0 24 24"><path d="M12 3l2.2 4.9 5.3.6-3.9 3.6 1 5.3L12 14.8 7.4 17.4l1-5.3L4.5 8.5l5.3-.6z"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></symbol>
@@ -291,6 +297,7 @@ async function logout() {
            Transition 在挂载同帧应用入场初始态，消除闪帧 -->
       <Transition name="view"><ChatView v-show="store.view === 'chat'" /></Transition>
       <Transition name="view"><WorkspaceView v-if="workspaceReady" /></Transition>
+      <Transition name="view"><MeetingView v-if="meetingReady" /></Transition>
       <Transition name="view"><TerminalView v-if="terminalReady" /></Transition>
       <Transition name="view"><RunsView v-if="store.view === 'runs'" /></Transition>
       <Transition name="view"><AutoView v-if="store.view === 'auto'" /></Transition>

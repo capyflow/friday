@@ -9,12 +9,12 @@ vi.mock('../src/api.js', () => ({ api: vi.fn() }))
 const CATALOG = {
   catalog: [
     {
-      id: 'codex', name: 'Codex（OpenAI）', installed: true,
+      id: 'codex', name: 'Codex（OpenAI）', installed: true, featured: true,
       path: '/opt/homebrew/bin/codex', check: 'codex',
       template: { name: 'codex', command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'] },
     },
     {
-      id: 'opencode', name: 'opencode', installed: true,
+      id: 'opencode', name: 'opencode', installed: true, featured: true,
       path: '/Users/u/.opencode/bin/opencode', check: 'opencode',
       template: { name: 'opencode', command: 'opencode', args: ['acp'] },
     },
@@ -78,7 +78,7 @@ describe('设置 → 智能体', () => {
     api.mockImplementation(async (method, url) => {
       if (method === 'GET' && url === '/api/acp/config') return { acp: { enabled: false, agents: [] } }
       if (method === 'GET' && url === '/api/acp/catalog') return { catalog: [{
-        id: 'codex', name: 'Codex（OpenAI）', installed: false,
+        id: 'codex', name: 'Codex（OpenAI）', installed: false, featured: true,
         check: 'codex', template: { name: 'codex', command: 'npx', args: ['-y', '@agentclientprotocol/codex-acp'] },
       }] }
       if (method === 'POST' && url === '/api/acp/install') return Promise.reject(installErr)
@@ -179,6 +179,65 @@ describe('设置 → 智能体', () => {
     await flushPromises()
     const saved = api.mock.calls.find(([method, url]) => method === 'POST' && url === '/api/acp/config')[2]
     expect(saved.acp.agents[0]).toMatchObject({ name: 'codex', workspace: '~/projects', enabled: false })
+  })
+
+  it('没有版本戳的本机二进制显示实测版本，并标注不是安装戳', async () => {
+    api.mockImplementation(async (method, url) => {
+      if (method === 'GET' && url === '/api/acp/config') return { acp: { agents: [{
+        name: 'opencode', command: '/opt/homebrew/bin/opencode', args: ['acp'],
+        materializedPath: '', detectedVersion: '1.18.20',
+      }] } }
+      if (method === 'GET' && url === '/api/acp/catalog') return { catalog: [] }
+      return { message: '已保存' }
+    })
+    await show()
+    const row = wrapper.get('.acp-agent')
+    // 版本号来自探测，不是安装登记戳：照样显示，但带「实测」小标
+    expect(row.get('.acp-plate-ver').text()).toBe('v1.18.20实测')
+    expect(row.find('.acp-ver-probe').exists()).toBe(true)
+    // 探测出来的版本不算「已是最新」：没有安装流程就没有升级判定
+    expect(row.find('.acp-plate-latest').exists()).toBe(false)
+    // 保存时只回传可写字段，探测值不回传
+    await openDetail('opencode')
+    await wrapper.findAll('button').find(b => b.text().includes('保存')).trigger('click')
+    await flushPromises()
+    const saved = api.mock.calls.find(([method, url]) => method === 'POST' && url === '/api/acp/config')[2]
+    expect(saved.acp.agents[0].version).toBe('')
+    expect(saved.acp.agents[0].detectedVersion).toBeUndefined()
+  })
+
+  it('目录默认只列精选与已在清单的条目，其余折进「显示全部」', async () => {
+    api.mockImplementation(async (method, url) => {
+      if (method === 'GET' && url === '/api/acp/config') return { acp: { agents: [
+        { name: 'codex', command: 'npx', args: ['-y', 'x'], version: '2.3.0' },
+      ] } }
+      if (method === 'GET' && url === '/api/acp/catalog') return { catalog: [
+        { id: 'codex', name: 'Codex', featured: true, installed: true, registered: true, template: { name: 'codex' } },
+        { id: 'qoder', name: 'Qoder', featured: true, installed: false, registered: false, template: { name: 'qoder' } },
+        { id: 'cline', name: 'Cline', featured: false, installed: false, registered: false, template: { name: 'cline' } },
+        { id: 'cursor', name: 'Cursor', featured: false, installed: true, registered: false, template: { name: 'cursor' } },
+        { id: 'minimax-code', name: 'MiniMax Code', featured: true, installed: false, registered: false, template: { name: 'minimax-code' } },
+      ] }
+      return { message: '已保存' }
+    })
+    await show()
+    const names = () => wrapper.findAll('.acp-cat-card').map(x => x.text())
+    // 精选（含未安装的 qoder / minimax-code）照常展示
+    expect(names().some(t => t.includes('Qoder'))).toBe(true)
+    expect(names().some(t => t.includes('MiniMax Code'))).toBe(true)
+    // 名单外的一律折起：即便本机装了（cursor），也不出现在默认视图里
+    expect(names().some(t => t.includes('Cline'))).toBe(false)
+    expect(names().some(t => t.includes('Cursor'))).toBe(false)
+    expect(wrapper.text()).toContain('折起 2 条未接入的 agent')
+
+    // 点「显示全部」把折起的放出来，再点回精选
+    await wrapper.findAll('button').find(b => b.text().startsWith('显示全部')).trigger('click')
+    await flushPromises()
+    expect(names().some(t => t.includes('Cline'))).toBe(true)
+    expect(names().some(t => t.includes('Cursor'))).toBe(true)
+    await wrapper.findAll('button').find(b => b.text() === '只看精选').trigger('click')
+    await flushPromises()
+    expect(names().some(t => t.includes('Cline'))).toBe(false)
   })
 
   it('新增与「添加到清单」后直接展开那一行', async () => {
@@ -328,7 +387,7 @@ describe('设置 → 智能体 → 认证', () => {
     api.mockImplementation(async (method, url) => {
       if (method === 'GET' && url === '/api/acp/config') return { acp: { enabled: false, agents: [] } }
       if (method === 'GET' && url === '/api/acp/catalog') return { catalog: [{
-        id: 'codex', name: 'Codex（OpenAI）', installed: false, check: 'codex',
+        id: 'codex', name: 'Codex（OpenAI）', installed: false, check: 'codex', featured: true,
         template: { name: 'codex', command: 'npx', args: ['-y', '-p', '@agentclientprotocol/codex-acp', 'codex-acp'] },
       }] }
       if (method === 'POST' && url === '/api/acp/install') return { message: '安装完成', agent: {

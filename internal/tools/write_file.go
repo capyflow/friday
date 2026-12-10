@@ -60,7 +60,16 @@ func (t *FileTools) resolveWrite(ctx context.Context, path string) (string, erro
 // requestWriteApproval 在 confirm 模式（且未开启编辑免审批）下为文件写入/编辑
 // 发起审批；auto/off 模式与 acceptEdits/fullAccess 权限模式直接放行。
 func requestWriteApproval(ctx context.Context, q *approval.Queue, tool, path, detail string) error {
-	if q == nil || !q.InternalApprovalRequired() {
+	if q == nil {
+		return nil
+	}
+	// 无人值守会话（会议席位）先问只读闸门：它比"编辑免审批"更硬，acceptEdits /
+	// fullAccess 也不能让会议里的内置 Friday 改用户的仓库。
+	if reason := q.ReadOnlyReason(ctx); reason != "" {
+		trace.Record(ctx, "approval", "%s %s 被拒：%s", tool, path, reason)
+		return fmt.Errorf("%w（%s）", approval.ErrDenied, reason)
+	}
+	if !q.InternalApprovalRequired() {
 		return nil
 	}
 	trace.Record(ctx, "approval", "%s 请求写入 %s，等待网页审批（超时 %s）", tool, path, q.Timeout())

@@ -411,7 +411,15 @@ func sameServerDef(a, b config.McpServerConfig) bool {
 // requestMcpApproval 在 confirm 模式（且未开启编辑免审批）下为 MCP 变更发起
 // 网页审批；auto/off 模式与 acceptEdits/fullAccess 权限模式直接放行。
 func requestMcpApproval(ctx context.Context, q *approval.Queue, action, name, detail string) error {
-	if q == nil || !q.InternalApprovalRequired() {
+	if q == nil {
+		return nil
+	}
+	// 同 requestWriteApproval：无人值守会话的只读闸门优先于编辑免审批。
+	if reason := q.ReadOnlyReason(ctx); reason != "" {
+		trace.Record(ctx, "approval", "mcp_edit %s %s 被拒：%s", action, name, reason)
+		return fmt.Errorf("%w（%s）", approval.ErrDenied, reason)
+	}
+	if !q.InternalApprovalRequired() {
 		return nil
 	}
 	summary := "mcp_edit " + action + " 服务器 " + name

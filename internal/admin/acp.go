@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	vhttp "github.com/capyflow/vortexv3/server/http"
@@ -38,6 +39,11 @@ type acpAgentView struct {
 	// MaterializedPath 该 agent 的 npx 物化目录绝对路径。走本机二进制、
 	// 或本机还没跑过该 agent（尚未物化）时为空字符串。
 	MaterializedPath string `json:"materializedPath"`
+	// DetectedVersion 本机二进制的实测版本（`<command> --version`）。只在
+	// 没有安装版本戳时才有值：手动添加的 agent 从来没走进 Friday 的安装流程，
+	// 光靠 config 里的 version 界面上永远是「版本未记录」，用户读起来像故障。
+	// 只读、不落盘；探测失败（无命令、包管理器拉起器、超时、没有版本号）为空。
+	DetectedVersion string `json:"detectedVersion,omitempty"`
 }
 
 // handleAcpConfigGet 返回智能体配置（已归一化的默认值一并回显）。
@@ -54,6 +60,21 @@ func (s *Server) handleAcpConfigGet(ctx *vhttp.Context) error {
 	for _, a := range cfg.Agents {
 		view.Agents = append(view.Agents, acpAgentView{AcpAgentConfig: a, MaterializedPath: paths[a.Name]})
 	}
+	// 没有版本戳的条目补一次实测版本。逐台并发、各自带超时；探测自己有缓存，
+	// 没升级过时重复打开设置页不再付代价（见 acp.DetectVersion）。
+	// 内置 Friday 没有启动命令，DetectVersion 会直接返回空，不必单独跳过。
+	var wg sync.WaitGroup
+	for i := range view.Agents {
+		if view.Agents[i].Version != "" {
+			continue
+		}
+		wg.Add(1)
+		go func(v *acpAgentView) {
+			defer wg.Done()
+			v.DetectedVersion = acp.DetectVersion(v.AcpAgentConfig)
+		}(&view.Agents[i])
+	}
+	wg.Wait()
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"acp": view})
 }
 
@@ -154,6 +175,15 @@ func (s *Server) handleAcpThreads(ctx *vhttp.Context) error {
 		cfg = s.cfg.Snapshot().Acp.Normalized()
 	}
 	threads := s.acp.List()
+	// 会议席位在隐藏工作区里，不属于用户的工作区导航：列表与汇总都跳过，
+	// 会议页自己按 meeting 接口取。
+	visible := make([]acp.Thread, 0, len(threads))
+	for _, th := range threads {
+		if th.MeetingID == "" {
+			visible = append(visible, th)
+		}
+	}
+	threads = visible
 	pending := s.pendingApprovalsByThread()
 	// 逐条会话带上待处理数：列表行要标「待处理」，不该让每个客户端再拉一遍
 	// /api/approvals 自己对齐（对齐逻辑还容易和会话列表的刷新节奏错位）。
