@@ -23,7 +23,7 @@ import { turnTotalText, answerText, histBlocks, turnOutcome } from '../blocks.js
 import { feedRate, fmtRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
-import { applyEvent, replayLiveTurn } from '../turnevents.js'
+import { applyEvent, replayLiveTurn, GOAL_STATUS_LABEL } from '../turnevents.js'
 import { ago, fmtTokens } from '../format.js'
 import { getPref, setPref } from '../prefs.js'
 import { store, toast } from '../store.js'
@@ -169,8 +169,11 @@ function stateOf(id) {
       runningTurnId: '', // 事件流确认正在跑的 turnId（另一端点发起时也能停）
       caps: null, capsLoading: false, capBusy: false,
       ctx: null,        // { used, size }；null = 该 agent 未上报
+      goal: null,       // 目标模式状态块（ThreadGoal），thread.goal.updated 事件驱动
       session: null,    // { cwd, dirs, extra, known, additionalDirectories } —— 目录生效情况
-      draft: '', pending: [], // 输入草稿与待发的图片也按会话分开
+      // 草稿从本地暂存恢复（见下方 DRAFT_PREFIX）：任何把会话前端态销毁重建的
+      // 路径都不该吞掉用户正在打的字（闪念笔记 2026-12-10 的队列 bug）。
+      draft: draftBackup(id), pending: [], // 输入草稿与待发的图片也按会话分开
       queue: [],        // 服务端队列快照：{ turnId, text, position, images, imageIds }——两端同一份
       queuePaused: false, // 队列是否暂停（服务端状态，两端同步）
       editingTurnId: '', // 正在行内编辑的那一条（空 = 没在编辑）
@@ -187,10 +190,22 @@ function dropState(id) {  // 会话没了，事件流也要收掉——留着连
   if (!st) return
   // 缓冲里的对象 URL 用完即释放（含排着没发的图片）
   for (const p of st.pending) URL.revokeObjectURL(p.url)
+  try { localStorage.removeItem(DRAFT_PREFIX + id) } catch { /* 忽略 */ }
   // 队列在服务端，图片由服务端暂存：这里没有要释放的对象 URL。
   delete states[id]
 }
 
+// 草稿本地暂存：按会话存 localStorage，写入节流 300ms。恢复点在 stateOf 的
+// 创建分支里——只要前端态被销毁重建（加载失败 dropState、页面刷新等），下次
+// 打开这条会话时草稿自动回来。
+const DRAFT_PREFIX = 'acp-draft-'
+function draftBackup(id) {
+  try { return localStorage.getItem(DRAFT_PREFIX + id) || '' } catch { return '' }
+}
+let draftSaveTimer = null
+function persistDraft(id, text) {
+  try { localStorage.setItem(DRAFT_PREFIX + id, text) } catch { /* 存不下就算了 */ }
+}
 const cur = computed(() => stateOf(currentId.value))
 const messages = computed(() => (cur.value ? cur.value.messages : []))
 // 工具面板入口：时间线里的“本轮改动”直接落到对应轮次，
@@ -222,6 +237,12 @@ const pendingImages = computed(() => (cur.value ? cur.value.pending : []))
 const input = computed({
   get: () => (cur.value ? cur.value.draft : ''),
   set: v => { if (cur.value) cur.value.draft = v },
+})
+watch(input, v => {
+  const id = currentId.value
+  if (!id) return
+  if (draftSaveTimer) clearTimeout(draftSaveTimer)
+  draftSaveTimer = setTimeout(() => persistDraft(id, v), 300)
 })
 // 后台正在生成的会话（列表据此标"生成中"）。本地 phase 是权威（事件流驱动、
 // 轮末精确归位）；服务端 state 是补充——手机端发起的轮本端没提交过也没订阅过，
@@ -341,7 +362,7 @@ function syncCtx(id, used, size, turn) {
   if (!st.ctx && id === currentId.value) ctxOpen.value = false
 }
 function toggleCtx() {
-  if (!ctx.value) return
+  if (!ctx.value && !goal.value) return
   popOpen.value = false
   capOpen.value = ''
   ctxOpen.value = !ctxOpen.value
@@ -673,6 +694,7 @@ async function load() {
     // 刷新列表时顺带更新各会话的水位；正在跑的一轮以它 SSE 里 done 帧的数字为准，
     // 别拿上一轮的旧值盖掉实时进度。
     for (const t of threads.value) {
+      if (states[t.id]) states[t.id].goal = t.goal || null
       if (states[t.id] && states[t.id].phase !== 'streaming') syncCtx(t.id, t.contextUsed, t.contextSize, t.turnUsage)
     }
     // 状态对账：本地认为还在生成、服务端说已经不在跑的会话（轮末收尾事件彻底
@@ -772,6 +794,7 @@ async function loadThreadMessages(tid) {
       }
     }
     syncCtx(tid, r.thread.contextUsed, r.thread.contextSize, r.thread.turnUsage)
+    st.goal = r.thread.goal || null
     // 队列也在服务端：打开会话时拉一份快照（排队项与暂停状态），两端同一份。
     loadQueue(tid)
     return r.seq || 0 // 投影覆盖到的事件序号：重订时按它续
@@ -848,6 +871,7 @@ async function select(id) {
       // 投影之后的事件必须重放，所以这里不做「取较大值」）。
       if (r.seq) since = r.seq
       syncCtx(id, r.thread.contextUsed, r.thread.contextSize, r.thread.turnUsage)
+      st.goal = r.thread.goal || null
       if (r.session) st.session = r.session
     } catch (e) {
       dropState(id) // 半成品缓冲会让下次重试更难判断，删掉重来
@@ -1282,6 +1306,45 @@ async function send() {
   await startTurn(owner, text, takePending(st))
 }
 
+/* ---------- 目标模式（ThreadGoal） ---------- */
+// 状态由 thread.goal.updated 事件驱动（onThreadEvent 特判区），这里只管
+// 控制动作与表单。设定/恢复会立即排入目标的第一/下一轮（服务端队列）。
+const goal = computed(() => (cur.value ? cur.value.goal : null))
+const goalMaxRounds = computed(() => (goal.value && goal.value.maxRounds) || 8)
+const goalFormOpen = ref(false)
+const goalDraftText = ref('')
+const goalDraftBudget = ref('')
+const goalDraftRounds = ref('')
+const goalBusy = ref(false)
+
+function startGoalForm() {
+  goalFormOpen.value = true
+  goalDraftText.value = goal.value ? goal.value.objective : ''
+  goalDraftBudget.value = String((goal.value && goal.value.tokenBudget) || 120000)
+  goalDraftRounds.value = String((goal.value && goal.value.maxRounds) || 8)
+}
+
+function submitGoal() {
+  const objective = goalDraftText.value.trim()
+  if (!objective) { toast('目标内容不能为空', true); return }
+  goalAction('set', { objective, tokenBudget: Number(goalDraftBudget.value) || 0, maxRounds: Number(goalDraftRounds.value) || 0 })
+}
+
+async function goalAction(action, extra = {}) {
+  if (!currentId.value || goalBusy.value) return
+  goalBusy.value = true
+  try {
+    const r = await api('POST', `/api/acp/threads/${currentId.value}/goal`, { action, ...extra })
+    if (cur.value) cur.value.goal = r.goal || null
+    if (action === 'set') goalFormOpen.value = false
+    toast({ set: '目标已设定，开始推进', pause: '目标已暂停', resume: '目标已恢复', clear: '目标已清除' }[action] || '已更新')
+  } catch (e) {
+    toast('目标操作失败：' + e.message, true)
+  } finally {
+    goalBusy.value = false
+  }
+}
+
 function queueState(id) { return states[id] || null }
 
 // queueUpsert 把「又排进一条」写进本端的队列视图。队列在服务端，这里只是把
@@ -1573,6 +1636,7 @@ function onThreadEvent(tid, ev) {
   else if (ev && ev.type === 'turn.canceled') queueRemove(tid, ev.turnId)
   else if (ev && ev.type === 'turn.start') queueRemove(tid, ev.turnId)
   else if (ev && ev.type === 'turn.queue') applyQueueSnapshot(tid, ev)
+  else if (ev && ev.type === 'thread.goal.updated') st.goal = ev.goal || null
   // 有内容落地就撤掉占位气泡；turn.start 只是「agent 接活了」，这之后才是
   // 等首字的空窗，占位还得留着。
   if (ev && ['delta', 'thinking', 'step', 'plan', 'paused', 'turn.end', 'turn.error', 'turn.canceled'].includes(ev.type)) {
@@ -1626,7 +1690,10 @@ async function startTurn(owner, text, shots) {
   const wasStreaming = st.phase === 'streaming'
   const prevTurnId = st.turnId
   const prevTyping = st.typing
-  if (shown()) input.value = ''
+  if (shown()) {
+    input.value = ''
+    persistDraft(owner, '')
+  }
   const attachments = shots.map(s => s.id)
   // 气泡直接渲染原图：用服务端 URL（/api/upload/:id），刷新后历史重载也能显示
   const sentImgs = attachments.map(id => '/api/upload/' + id)
@@ -2039,6 +2106,11 @@ function previewImages(urls, at = 0) {
               <template v-if="current.policyFallback"> · <span class="ag-policy" :title="current.policyNote">审批档位实际是 {{ current.policyValueName || current.policyValue }}</span></template>
               <template v-else-if="current.policyNote"> · <span class="ag-policy" :title="current.policyNote">审批档位未下发</span></template>
             </span>
+            <!-- 目标推进中才亮：点击打开上下文/目标弹层 -->
+            <button v-if="goal && goal.status === 'active'" class="goal-pill" type="button"
+                    aria-label="查看目标" title="目标推进中，点击查看详情" @click.stop="toggleCtx">
+              ⟳ 目标 · {{ goal.rounds }}/{{ goalMaxRounds }} 轮
+            </button>
           </div>
           <!-- 工具面板入口：终端、文件、改动、Git 管理、项目记忆、验证都收在右侧那一列。
                点开把对话分成两栏（面板在右）；面板右上角还有展开按钮，能在工作区内
@@ -2262,8 +2334,8 @@ function previewImages(urls, at = 0) {
             </button>
           </div>
           <!-- 上下文弹层：agent 自报的窗口水位，只读；ACP 无压缩/清除接口 -->
-          <div v-if="ctx" v-show="ctxOpen" ref="ctxWrap" class="popover ctx-popover" id="agCtxPopover">
-            <div class="popover-title pop-anim">上下文</div>
+          <div v-if="ctx || goal" v-show="ctxOpen" ref="ctxWrap" class="popover ctx-popover" id="agCtxPopover">
+            <div class="popover-title pop-anim">{{ ctx ? '上下文' : '目标' }}</div>
             <template v-if="ctxHasUsage">
               <div class="ctx-meter pop-anim" :class="ctxHot ? 'hot' : ''">
                 <div class="ctx-fill" :style="{ width: ctxBarPct + '%' }"></div>
@@ -2273,7 +2345,7 @@ function previewImages(urls, at = 0) {
                 <span class="meta">占用 {{ fmtTokens(ctx.used) }} / 窗口 {{ fmtTokens(ctx.size) }} tokens（agent 自报）</span>
               </p>
             </template>
-            <template v-else-if="ctx.size > 0">
+            <template v-else-if="ctx && ctx.size > 0">
               <p class="ctx-line pop-anim">
                 <b>{{ fmtTokens(ctx.size) }}</b>
                 <span class="meta">上下文窗口 tokens；agent 未上报当前占用。占用只有 agent 自己知道（ACP 规定由 agent 上报），Friday 不替它推算。</span>
@@ -2286,12 +2358,38 @@ function previewImages(urls, at = 0) {
               </p>
             </template>
             <!-- 本轮用量：与窗口占用分开的一条数据（ACP 的 PromptResponse.usage） -->
-            <p v-if="ctx.turn" class="ctx-line pop-anim">
+            <p v-if="ctx && ctx.turn" class="ctx-line pop-anim">
               <b>{{ fmtTokens(ctxTurnTotal) }}</b>
               <span class="meta">最近一轮送进模型的 tokens（未命中缓存 {{ fmtTokens(ctx.turn.in) }}<template v-if="ctx.turn.cacheRead"> + 缓存命中 {{ fmtTokens(ctx.turn.cacheRead) }}</template>），输出 {{ fmtTokens(ctx.turn.out) }}</span>
             </p>
             <div class="perm-foot pop-anim">
               数字来自 agent 的 usage_update，上下文由 agent 的会话自己管理；ACP 协议不提供压缩或清除，重开会话会丢历史。
+            </div>
+            <!-- 目标模式：objective 挂会话，内核每轮末自动续排（走标准队列）；
+                 完成由模型按验收纪律申报，预算与轮数由系统硬停。 -->
+            <div class="ctx-goal pop-anim">
+              <div class="ctx-goal-title">目标</div>
+              <template v-if="goal">
+                <p class="ctx-line"><b>{{ GOAL_STATUS_LABEL[goal.status] || goal.status }}</b>
+                  <span class="meta">第 {{ goal.rounds }}/{{ goalMaxRounds }} 轮<template v-if="goal.tokenBudget"> · 已用 {{ fmtTokens(goal.tokensUsed) }} / {{ fmtTokens(goal.tokenBudget) }} tokens</template></span></p>
+                <p class="ctx-goal-obj">{{ goal.objective }}</p>
+                <div v-if="goal.status !== 'complete' && goal.status !== 'limited'" class="ctx-goal-acts">
+                  <button v-if="goal.status === 'active'" class="btn sm" :disabled="goalBusy" @click="goalAction('pause')">暂停</button>
+                  <button v-if="goal.status === 'paused' || goal.status === 'blocked'" class="btn sm" :disabled="goalBusy" @click="goalAction('resume')">恢复</button>
+                  <button class="btn sm" :disabled="goalBusy" @click="goalAction('clear')">清除</button>
+                  <button class="btn sm" :disabled="goalBusy" @click="startGoalForm">重新设定</button>
+                </div>
+              </template>
+              <button v-if="!goal && !goalFormOpen" class="btn sm ctx-goal-add" @click="startGoalForm">设定目标…</button>
+              <template v-if="goalFormOpen">
+                <textarea v-model="goalDraftText" class="dlg-input ctx-goal-input" rows="3"
+                          aria-label="目标内容" placeholder="要 agent 自主推进的目标，如：把仓库测试跑绿并输出报告"></textarea>
+                <div class="ctx-goal-row">
+                  <label class="meta">预算 tokens <input v-model="goalDraftBudget" class="ctx-goal-num" inputmode="numeric" aria-label="token 预算（0 为不限）"></label>
+                  <label class="meta">轮数 <input v-model="goalDraftRounds" class="ctx-goal-num" inputmode="numeric" aria-label="最大轮数"></label>
+                  <button class="btn sm primary" :disabled="goalBusy || !goalDraftText.trim()" @click="submitGoal">{{ goalBusy ? '…' : (goal ? '重新开始' : '开始推进') }}</button>
+                </div>
+              </template>
             </div>
           </div>
         </div>

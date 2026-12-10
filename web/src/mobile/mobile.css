@@ -307,6 +307,25 @@ html[data-theme="dark"] .m-btn.wait { color: #FBBF24; }
   padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border); background: var(--bg);
 }
+/* 目标入口 chip（输入框上方的常驻入口，与能力 chip 分开以免混入其计数） */
+.m-goal-entry {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 999px; border: 1px dashed var(--border);
+  background: none; color: var(--fg-2); font-size: 12px; cursor: pointer;
+}
+.m-goal-entry.open { border-style: solid; color: var(--fg); }
+
+/* 目标模式条与详情弹层 */
+.m-goal-bar {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 5px 12px; border-bottom: 1px solid var(--border);
+  background: rgba(37, 99, 235, .06); font-size: 12px;
+}
+.m-goal-txt { flex: 1; min-width: 0; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-goal-obj { margin: 0; font-size: 13px; line-height: 1.55; white-space: pre-wrap; }
+.m-goal-input { width: 100%; min-height: 72px; resize: vertical; }
+.m-goal-set { display: flex; flex-direction: column; gap: 8px; }
+
 /* 「回到最新」悬浮钮：对话不在底部时浮现（Codex 风格圆钮） */
 .jump-bottom {
   position: absolute; top: -42px; left: 50%; transform: translateX(-50%);

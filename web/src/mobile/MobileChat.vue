@@ -16,7 +16,7 @@ import SessionStatusBadge from '../components/SessionStatusBadge.vue'
 import { feedRate } from '../speed.js'
 import { createFootScrollKeep } from '../scrollkeep.js'
 import { subscribe, clientId, deviceLabel } from '../events.js'
-import { applyEvent, replayLiveTurn } from '../turnevents.js'
+import { applyEvent, replayLiveTurn, GOAL_STATUS_LABEL } from '../turnevents.js'
 import TimelineBlocks from '../components/TimelineBlocks.vue'
 import { onKeyboard } from './keyboard.js'
 import { approvalsFor } from '../approvals.js'
@@ -58,6 +58,27 @@ let runningTurnId = ''
 // 排队的项跑掉。旧实现在本端存队列、收尾后再 POST 一次——主会话上服务端已经
 // 排过队了，同一句提问会被跑两遍。
 const queued = ref(false)
+// 目标模式（ThreadGoal）：状态由 thread.goal.updated 事件驱动，控制走
+// POST /api/acp/threads/:id/goal。桌面端同款语义（active 才自动续轮）。
+const goal = ref(null)
+const goalSheetOpen = ref(false)
+const goalBusy = ref(false)
+const goalDraftText = ref('')
+const goalStatusLabel = () => GOAL_STATUS_LABEL[goal.value?.status] || goal.value?.status || ''
+async function goalAction(action, extra = {}) {
+  if (goalBusy.value || props.kind !== 'thread') return
+  goalBusy.value = true
+  try {
+    const r = await api('POST', `/api/acp/threads/${props.thread.id}/goal`, { action, ...extra })
+    goal.value = r.goal || null
+    toast({ set: '目标已设定，开始推进', pause: '目标已暂停', resume: '目标已恢复', clear: '目标已清除' }[action] || '已更新')
+    if (action === 'set') goalDraftText.value = ''
+  } catch (e) {
+    toast('目标操作失败：' + e.message, true)
+  } finally {
+    goalBusy.value = false
+  }
+}
 const device = deviceLabel() // 设备标签：另一端看到消息时标「来自手机端」
 
 const canSend = () => !streaming.value && (input.value.trim() || attachments.value.length)
@@ -142,6 +163,7 @@ async function load() {
       // 服务端重放补齐（另一端正在跑的那一轮的提问与已产出的回答才不会丢）。
       sinceSeq.value = r.seq || 0
       const th = r.thread || {}
+      goal.value = th.goal || null
       const hist = th.messages || []
       // 本机在途那一轮在投影里还没有（要轮末才落）：覆盖前把它接回去，与桌面
       // applyThreadMessages 同一条纪律——否则刚发出的提问会被一次重拉冲掉。
@@ -224,6 +246,7 @@ function eventCtx() {
   return {
     messages: messages.value,
     mine: clientId,
+    onGoal: g => { goal.value = g },
     makeBot: () => reactive({ role: 'bot', text: '', streaming: true, paused: false, blocks: [], turn: null, round: 0 }),
     makeUser: (text, images) => reactive({ role: 'user', text, images: images || [] }),
     // 另一端发起的轮次（重放或实时事件）：本端没提交过，靠 turn.start 把「正在回答」
@@ -525,6 +548,16 @@ defineExpose({ load })
       <span v-if="localStatus.detail" class="m-status-detail">{{ localStatus.detail }}</span>
       <button v-if="localStatus.id === 'failed'" class="m-btn small" type="button" @click="retryLast">重试</button>
     </div>
+    <!-- 目标模式条：objective 挂会话，内核每轮末自动续排；点文字开详情弹层 -->
+    <div v-if="goal" class="m-goal-bar" role="status">
+      <span class="m-goal-txt" @click="goalSheetOpen = true">
+        ⟳ 目标 · {{ goalStatusLabel() }} · 第 {{ goal.rounds }}/{{ goal.maxRounds || 8 }} 轮
+      </span>
+      <button v-if="goal.status === 'active'" class="m-btn small" type="button"
+              :disabled="goalBusy" @click="goalAction('pause')">暂停</button>
+      <button v-if="goal.status === 'paused' || goal.status === 'blocked'" class="m-btn small" type="button"
+              :disabled="goalBusy" @click="goalAction('resume')">恢复</button>
+    </div>
     <div ref="scroller" class="m-chat-list" @scroll="noteStick" @click="e => { const c = e.target.closest?.('.file-chip'); if (c?.dataset.path) emit('preview', c.dataset.path) }">
       <template v-for="(m, i) in messages" :key="i">
         <div v-if="m.role === 'note'" class="ag-note">{{ m.text }}</div>
@@ -577,6 +610,14 @@ defineExpose({ load })
         <MobileApprovalCard v-for="it in cards" :key="it.id" :item="it" />
       </div>
       <div v-if="paused" class="m-composer-hint">上一条回答已暂停，部分内容已保留</div>
+      <!-- 目标模式入口：没有目标时也能进来设定；有目标时显示状态词。 -->
+      <div v-if="kind === 'thread'" class="m-cap-row">
+        <button type="button" class="m-goal-entry" aria-label="目标模式"
+                :class="{ open: goalSheetOpen }" @click="goalSheetOpen = true">
+          <span class="m-cap-k">⟳ 目标</span>
+          <span v-if="goal" class="m-cap-v">{{ goalStatusLabel() }}</span>
+        </button>
+      </div>
       <!-- 会话配置：模型 / 思考强度 / 审批档位。主会话没有会话级配置，整行不出现。 -->
       <div v-if="kind === 'thread' && (capsLoading || (caps && caps.length))" class="m-cap-row">
         <span v-if="capsLoading && !caps" class="m-cap-chip is-loading">配置加载中…</span>
@@ -633,6 +674,32 @@ defineExpose({ load })
         </div>
         <div class="m-sheet-acts">
           <button class="m-btn block" type="button" @click="capSheet = ''">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 目标详情弹层：objective、推进进度、预算与控制（暂停/恢复/清除/设定） -->
+    <div v-if="goalSheetOpen" class="m-sheet-mask" @click.self="goalSheetOpen = false">
+      <div class="m-sheet" role="dialog" aria-label="目标">
+        <div class="m-sheet-title">目标<span class="m-sheet-note" v-if="goal">{{ goalStatusLabel() }} · 第 {{ goal.rounds }}/{{ goal.maxRounds || 8 }} 轮<template v-if="goal.tokenBudget"> · {{ goal.tokensUsed }}/{{ goal.tokenBudget }} tokens</template></span></div>
+        <p v-if="goal" class="m-goal-obj">{{ goal.objective }}</p>
+        <div v-if="goal && goal.status !== 'complete' && goal.status !== 'limited'" class="m-sheet-acts">
+          <button v-if="goal.status === 'active'" class="m-btn" type="button" :disabled="goalBusy" @click="goalAction('pause')">暂停</button>
+          <button v-if="goal.status === 'paused' || goal.status === 'blocked'" class="m-btn" type="button" :disabled="goalBusy" @click="goalAction('resume')">恢复</button>
+          <button class="m-btn" type="button" :disabled="goalBusy" @click="goalAction('clear')">清除</button>
+        </div>
+        <div class="m-goal-set">
+          <textarea v-model="goalDraftText" class="m-goal-input" rows="3"
+                    aria-label="目标内容" placeholder="要 agent 自主推进的目标"></textarea>
+          <div class="m-sheet-acts">
+            <button class="m-btn primary" type="button" :disabled="goalBusy || !goalDraftText.trim()"
+                    @click="goalAction('set', { objective: goalDraftText.trim(), tokenBudget: 120000, maxRounds: 8 })">
+              {{ goal ? '重新开始' : '开始推进' }}
+            </button>
+          </div>
+        </div>
+        <div class="m-sheet-acts">
+          <button class="m-btn block" type="button" @click="goalSheetOpen = false">关闭</button>
         </div>
       </div>
     </div>

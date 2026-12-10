@@ -315,6 +315,17 @@ async function server(method, url, body) {
     data.workspaces = data.workspaces.filter(w => w.id !== wsMatch[1])
     return json({ message: '已删除该工作区及其会话', threadIds: ids })
   }
+  if (method === 'POST' && /^\/api\/acp\/threads\/[^/]+\/goal$/.test(url)) {
+    const t = data.threads.find(x => x.id === url.split('/')[4])
+    if (!t) throw new Error('未找到该会话')
+    if (body.action === 'set') {
+      t.goal = { objective: body.objective, status: 'active', tokenBudget: body.tokenBudget || 0,
+        tokensUsed: 0, maxRounds: body.maxRounds || 8, rounds: 0, progress: [] }
+    } else if (body.action === 'pause') t.goal.status = 'paused'
+    else if (body.action === 'resume') t.goal.status = 'active'
+    else if (body.action === 'clear') t.goal = null
+    return json({ goal: t.goal })
+  }
   if (method === 'POST' && /^\/api\/acp\/threads\/[^/]+\/handoff$/.test(url)) {
     const old = data.threads.find(t => t.id === url.split('/')[4])
     if (!old) throw new Error('未找到该会话')
@@ -620,7 +631,8 @@ describe('工作区页：两级栏与投影', () => {
     expect(wrapper.get('#agCtxPopover').text()).not.toContain('总结并新开')
     const acts = wrapper.findAll('#agCtxPopover button').map(b => b.text())
     expect(acts.filter(t => /压缩|清除|总结|交接/.test(t))).toHaveLength(0)
-    expect(wrapper.findAll('#agCtxPopover button')).toHaveLength(0)
+    // 只剩目标入口（新功能）：上下文本身仍然只读
+    expect(acts).toEqual(['设定目标…'])
   })
 
   // 交接入口只在会话「⋯」菜单里（上下文弹层不再做），agent 不报上下文也能用。
@@ -1350,6 +1362,61 @@ describe('一轮进行中切换会话', () => {
     expect(wrapper.find('.qbar').exists()).toBe(false) // 队首开跑 → 移出队列条
     expect(timeline()).toContain('排队一')
     expect(timeline()).not.toContain('排队中 · 第 1 位')
+  })
+
+  // 闪念笔记 2026-12-10：草稿本地暂存——前端态被销毁重建后，正在打的字要回来。
+  it('草稿本地暂存：销毁重建后自动恢复，输入即时落盘', async () => {
+    localStorage.setItem('acp-draft-th1', '历史草稿')
+    data.threads = [copy(thread)]
+    await show()
+    await pickSession('第一件事')
+    const ta = wrapper.get('[aria-label="智能体输入"]')
+    expect(ta.element.value).toBe('历史草稿')
+    await ta.setValue('新内容')
+    await new Promise(r => setTimeout(r, 400)) // 越过节流窗口
+    expect(localStorage.getItem('acp-draft-th1')).toBe('新内容')
+    // 删除会话连暂存一起清
+    const menu = await openThreadMenu('第一件事')
+    await menu.get('[aria-label="删除 第一件事"]').trigger('click')
+    await flushPromises()
+    const dlg = wrapper.get('[aria-label="删除会话确认"]')
+    await dlg.get('[aria-label="确认删除"]').trigger('click')
+    await flushPromises()
+    expect(localStorage.getItem('acp-draft-th1')).toBe(null)
+  })
+
+  // 目标模式：状态卡（上下文弹层）与头部 pill，控制走 /goal 接口。
+  it('goal 状态卡：事件驱动更新、按钮走 /goal 接口', async () => {
+    data.threads = [{ ...thread, goal: { objective: '把测试跑绿', status: 'active',
+      tokenBudget: 120000, tokensUsed: 15000, maxRounds: 8, rounds: 3 } }]
+    await show()
+    await pickSession('第一件事')
+    // 头部 pill（运行中才亮）
+    expect(wrapper.get('.goal-pill').text()).toContain('3/8')
+    await wrapper.get('.goal-pill').trigger('click')
+    const pop = wrapper.get('#agCtxPopover')
+    expect(pop.text()).toContain('把测试跑绿')
+    expect(pop.text()).toContain('运行中')
+    expect(pop.text()).toContain('15k / 120k tokens')  // tokensUsed
+    api.mockClear()
+    await pop.findAll('button').find(b => b.text() === '暂停').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('POST', '/api/acp/threads/th1/goal', { action: 'pause' })
+    // 服务端回 paused → pill 熄灭
+    expect(wrapper.find('.goal-pill').exists()).toBe(false)
+  })
+
+  it('goal 事件：thread.goal.updated 驱动状态与 pill，null 即清除', async () => {
+    data.threads = [copy(thread)]
+    await show()
+    await pickSession('第一件事')
+    expect(wrapper.find('.goal-pill').exists()).toBe(false)
+    pushTurn('th1', '', { type: 'thread.goal.updated', goal: { objective: 'x', status: 'active', rounds: 1, maxRounds: 8 } })
+    await flushPromises()
+    expect(wrapper.get('.goal-pill').text()).toContain('1/8')
+    pushTurn('th1', '', { type: 'thread.goal.updated', goal: null })
+    await flushPromises()
+    expect(wrapper.find('.goal-pill').exists()).toBe(false)
   })
 
   it('撤掉排队项：走服务端接口，两端同时生效', async () => {

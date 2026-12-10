@@ -63,9 +63,25 @@ function userFor(ctx, turnId, text) {
 //   onError(text)   错误回调
 //   onStatus(text)  状态行回调
 //   onRemoteUser(m) 收到「另一端发来的用户消息」回调（加「来自手机端」标识）
+// 目标状态展示词（桌面与手机共用一份口径）。
+export const GOAL_STATUS_LABEL = {
+  active: '运行中',
+  paused: '已暂停',
+  blocked: '受阻',
+  complete: '已达成',
+  limited: '预算用尽',
+}
+
 export function applyEvent(ev, ctx) {
   if (!ev || !ev.type) return
   const type = ev.type
+
+  if (type === 'thread.goal.updated') {
+    // 目标模式状态快照：goal 为 null 表示已清除。不进时间线，由各端的
+    // onGoal 回调更新 goal 卡片（queuePanel 特判区同款模式）。
+    if (ctx.onGoal) ctx.onGoal(ev.goal || null)
+    return
+  }
 
   if (type === 'user.message') {
     // 同一条已经有气泡了（自己发的乐观气泡）：转正，不新建。

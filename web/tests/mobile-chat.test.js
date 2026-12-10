@@ -107,3 +107,65 @@ describe('事件订阅的生命周期', () => {
     expect(es.closed).toBe(true)
   })
 })
+
+// 目标模式：状态条随 load 与 /goal 接口更新（thread.goal.updated 事件走同一
+// applyEvent 的 onGoal，桌面用例已覆盖解析，这里验 UI 与控制）。
+describe('移动端目标模式', () => {
+  beforeEach(() => { apiMock.mockReset(); toastMock.mockClear() })
+
+  it('goal 状态条随 load 与接口更新，暂停/恢复/详情按钮走 /goal', async () => {
+    let goal = { objective: '跑绿测试', status: 'active', tokenBudget: 120000,
+      tokensUsed: 15000, maxRounds: 8, rounds: 3, progress: [] }
+    apiMock.mockImplementation(async (method, path, body) => {
+      if (method === 'GET' && path === '/api/acp/threads/t1') return { thread: { id: 't1', messages: [], goal } }
+      if (method === 'GET' && path === '/api/acp/threads/t1/options') return { capabilities: [] }
+      if (method === 'POST' && path === '/api/acp/threads/t1/goal') {
+        if (body.action === 'set') goal = { ...goal, objective: body.objective, status: 'active' }
+        else if (body.action === 'pause') goal = { ...goal, status: 'paused' }
+        else if (body.action === 'resume') goal = { ...goal, status: 'active' }
+        else if (body.action === 'clear') goal = null
+        return { goal }
+      }
+      return {}
+    })
+    const w = await mountChat('thread', { id: 't1', agent: 'codex' })
+    const bar = w.get('.m-goal-bar')
+    expect(bar.text()).toContain('运行中')
+    expect(bar.text()).toContain('3/8')
+    // 状态条上的快捷暂停
+    await bar.get('button').trigger('click')
+    await flushPromises()
+    expect(apiMock).toHaveBeenCalledWith('POST', '/api/acp/threads/t1/goal', { action: 'pause' })
+    expect(w.get('.m-goal-bar').text()).toContain('已暂停')
+    // 详情弹层：恢复 + 清除
+    await w.get('.m-goal-txt').trigger('click')
+    const sheet = w.get('[aria-label="目标"]')
+    expect(sheet.text()).toContain('跑绿测试')
+    await sheet.findAll('button').find(b => b.text() === '恢复').trigger('click')
+    await flushPromises()
+    expect(w.get('.m-goal-bar').text()).toContain('运行中')
+    await sheet.findAll('button').find(b => b.text() === '清除').trigger('click')
+    await flushPromises()
+    expect(w.find('.m-goal-bar').exists()).toBe(false)
+  })
+
+  it('设定目标：详情弹层里填 objective 提交 set', async () => {
+    apiMock.mockImplementation(async (method, path, body) => {
+      if (method === 'GET' && path === '/api/acp/threads/t1') return { thread: { id: 't1', messages: [], goal: null } }
+      if (method === 'GET' && path === '/api/acp/threads/t1/options') return { capabilities: [] }
+      if (method === 'POST' && path === '/api/acp/threads/t1/goal') {
+        return { goal: { objective: body.objective, status: 'active', tokenBudget: body.tokenBudget, maxRounds: body.maxRounds, rounds: 0, tokensUsed: 0, progress: [] } }
+      }
+      return {}
+    })
+    const w = await mountChat('thread', { id: 't1', agent: 'codex' })
+    // 没有目标条，但输入框上方有「目标」chip 作为设定入口
+    await w.get('[aria-label="目标模式"]').trigger('click')
+    await w.get('[aria-label="目标内容"]').setValue('把部署脚本理顺')
+    await w.findAll('button').find(b => b.text() === '开始推进').trigger('click')
+    await flushPromises()
+    expect(apiMock).toHaveBeenCalledWith('POST', '/api/acp/threads/t1/goal',
+      { action: 'set', objective: '把部署脚本理顺', tokenBudget: 120000, maxRounds: 8 })
+    expect(w.get('.m-goal-bar').text()).toContain('运行中')
+  })
+})
