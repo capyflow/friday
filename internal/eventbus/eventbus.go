@@ -47,6 +47,10 @@ const (
 	// TypeTurnError 是一轮失败。
 	TypeTurnError = "turn.error"
 	// TypeTurnCanceled 是排队中的那一轮被取消。
+	TypeThreadGoal = "thread.goal.updated"
+	// thread.goal.updated 的载荷是 {"goal": {...}|null}：会话目标状态块的整体
+	// 快照（null = 已清除）。目标模式的推进/暂停/达成/预算用尽都发这一帧，
+	// 两端据此刷新 goal 卡片。
 	TypeTurnCanceled = "turn.canceled"
 	// TypeTurnQueue 是队列状态变化（暂停/继续）。排队项本身用 turn.queued /
 	// turn.canceled / turn.start 表达，这一帧只带队列的开关状态。

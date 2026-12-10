@@ -459,6 +459,26 @@ func (s *Server) handleAcpStop(ctx *vhttp.Context) error {
 	return ctx.JsonResponse(vhttp.Codes.Success, map[string]string{"message": "已发送停止指令"})
 }
 
+// handleAcpGoal 控制会话的目标模式（POST /api/acp/threads/:id/goal）。
+// body {"action":"set|pause|resume|clear", "objective":"...", "tokenBudget":120000, "maxRounds":8}。
+// set/resume 会立即排入目标的第一/下一轮（走标准队列）；成功返回最新 goal 快照。
+func (s *Server) handleAcpGoal(ctx *vhttp.Context) error {
+	var req struct {
+		Action      string `json:"action"`
+		Objective   string `json:"objective"`
+		TokenBudget int64  `json:"tokenBudget"`
+		MaxRounds   int    `json:"maxRounds"`
+	}
+	if err := ctx.UnmarshalBody(&req); err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": "请求体须为 JSON 对象"})
+	}
+	th, err := s.acp.SetGoal(ctx.GinContext().Param("id"), req.Action, req.Objective, req.TokenBudget, req.MaxRounds)
+	if err != nil {
+		return ctx.JsonResponse(vhttp.Codes.BadRequest, map[string]string{"error": err.Error()})
+	}
+	return ctx.JsonResponse(vhttp.Codes.Success, map[string]any{"goal": th.Goal})
+}
+
 // handleAcpOptionsGet 返回该 thread 会话的统一能力清单（GET
 // /api/acp/threads/:id/options）。清单是归一化产物（configOptions/models/modes
 // 三种来源收敛，见 internal/acp/options.go）：agent 不支持的能力直接缺席，前端

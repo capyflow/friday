@@ -4607,3 +4607,169 @@ func TestTailIdleWatchdogStaysQuietOnNormalEnd(t *testing.T) {
 		t.Fatalf("正常收尾不该报尾部静默: %v", statuses())
 	}
 }
+
+// ---------- 目标模式（ThreadGoal） ----------
+
+// waitForGoal 轮询等目标状态到期望值（自动续轮在 goroutine 里推进，只能等）。
+func waitForGoal(t *testing.T, m *Manager, id string, cond func(g *ThreadGoal) bool) *ThreadGoal {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		th, ok := m.Get(id)
+		if ok && th.Goal != nil && cond(th.Goal) {
+			g := *th.Goal
+			return &g
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	th, _ := m.Get(id)
+	if th.Goal == nil {
+		t.Fatalf("目标状态超时：会话没有 goal")
+	}
+	t.Fatalf("目标状态超时：当前 %+v", th.Goal)
+	return nil
+}
+
+// goalScript 按轮次发出预置回答（promptScript 的返回值是 stopReason，回答
+// 文本要走 session/update 的 agent_message_chunk）。
+func goalScript(answers []string) func(fc *fakeConn, sid string) string {
+	round := 0
+	return func(fc *fakeConn, sid string) string {
+		i := round
+		round++
+		if i >= len(answers) {
+			i = len(answers) - 1
+		}
+		fc.w.notify("session/update", update(sid, "agent_message_chunk",
+			map[string]any{"content": textBlock(answers[i])}))
+		return "end_turn"
+	}
+}
+
+// set 与首轮：set goal 后自动排入第 1 轮；两轮 [继续] + 一轮 [达成] 后停在
+// complete，不再续排。
+func TestGoalAutoContinuesUntilAchieved(t *testing.T) {
+	cfg := testConfig(t)
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: goalScript([]string{
+		"[继续] 做了第一步",
+		"[继续] 做了第二步",
+		"[达成] 全部完成并验证",
+	})})
+	th := mustThread(t, m)
+	if _, err := m.SetGoal(th.ID, "set", "把仓库测试跑绿", 0, 8); err != nil {
+		t.Fatalf("set goal 失败: %v", err)
+	}
+	g := waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalComplete })
+	if g.Rounds != 3 {
+		t.Fatalf("应推进 3 轮，实际 %d", g.Rounds)
+	}
+	if len(g.Progress) != 3 || !strings.Contains(g.Progress[2], "全部完成") {
+		t.Fatalf("进展摘要不对: %+v", g.Progress)
+	}
+	// 稳定一会：complete 之后不应再有续排
+	time.Sleep(300 * time.Millisecond)
+	g2 := waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalComplete })
+	if g2.Rounds != 3 {
+		t.Fatalf("complete 后不应续排，轮数变成 %d", g2.Rounds)
+	}
+}
+
+// 预算是系统硬约束：tokenBudget=20，每轮 10+5=15，第 2 轮后触顶 → limited。
+func TestGoalLimitedByTokenBudget(t *testing.T) {
+	cfg := testConfig(t)
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: goalScript([]string{
+		"[继续] 第一步", "[继续] 第二步",
+	})})
+	th := mustThread(t, m)
+	if _, err := m.SetGoal(th.ID, "set", "持续推进", 20, 8); err != nil {
+		t.Fatalf("set goal 失败: %v", err)
+	}
+	g := waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalLimited })
+	if g.Rounds != 2 || g.TokensUsed < 20 {
+		t.Fatalf("预算触顶状态不对: %+v", g)
+	}
+}
+
+// 受阻审计：连续两轮 [受阻] 才置 blocked；受阻一轮后转 [继续] 则继续推进。
+func TestGoalBlockedNeedsTwoStalls(t *testing.T) {
+	cfg := testConfig(t)
+	// 先验证单轮受阻不挂起
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: goalScript([]string{
+		"[受阻] 缺少信息", "[达成] 想明白了，完成",
+	})})
+	th := mustThread(t, m)
+	if _, err := m.SetGoal(th.ID, "set", "问一圈", 0, 8); err != nil {
+		t.Fatalf("set goal 失败: %v", err)
+	}
+	g := waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalComplete })
+	if g.Status != GoalComplete {
+		t.Fatalf("受阻一轮后应继续推进，实际 %s", g.Status)
+	}
+
+	// 再验证连续两轮受阻 → blocked
+	m2 := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: goalScript([]string{
+		"[受阻] 卡住了", "[受阻] 还是卡着",
+	})})
+	th2 := mustThread(t, m2)
+	if _, err := m2.SetGoal(th2.ID, "set", "死磕一个墙", 0, 8); err != nil {
+		t.Fatalf("set goal 失败: %v", err)
+	}
+	waitForGoal(t, m2, th2.ID, func(g *ThreadGoal) bool { return g.Status == GoalBlocked })
+}
+
+// 停止语义：用户手动停止 → 目标置 paused，本轮后不再自动续；resume 恢复推进。
+func TestGoalPausesOnUserStop(t *testing.T) {
+	cfg := testConfig(t)
+	started := make(chan struct{})
+	once := sync.Once{}
+	scriptRounds := 0
+	m := newTestManager(t, &cfg, nil, &fakeAgent{promptScript: func(fc *fakeConn, sid string) string {
+		scriptRounds++
+		if scriptRounds == 1 {
+			once.Do(func() { close(started) })
+			time.Sleep(1200 * time.Millisecond) // 第一轮跑长一点，留出停止窗口
+			fc.w.notify("session/update", update(sid, "agent_message_chunk",
+				map[string]any{"content": textBlock("[继续] 还在做")}))
+			return "end_turn"
+		}
+		fc.w.notify("session/update", update(sid, "agent_message_chunk",
+			map[string]any{"content": textBlock("[达成] 完成")}))
+		return "end_turn"
+	}})
+	th := mustThread(t, m)
+	if _, err := m.SetGoal(th.ID, "set", "长任务", 0, 8); err != nil {
+		t.Fatalf("set goal 失败: %v", err)
+	}
+	<-started
+	// 等轮次真的在跑（turnStartedAt 已挂）
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		lv := m.live[th.ID]
+		running := lv != nil && lv.turnID != ""
+		m.mu.Unlock()
+		if running || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := m.StopTurn(th.ID, func() string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.live[th.ID].turnID
+	}()); err != nil {
+		t.Fatalf("停止失败: %v", err)
+	}
+	g := waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalPaused })
+	// 被打断的这轮不计入轮数；等一小会确认没有续排
+	time.Sleep(300 * time.Millisecond)
+	g2, _ := m.Get(th.ID)
+	if g2.Goal == nil || g2.Goal.Rounds != g.Rounds {
+		t.Fatalf("暂停后不应续排: %+v", g2.Goal)
+	}
+	// resume：恢复推进直到达成
+	if _, err := m.SetGoal(th.ID, "resume", "", 0, 0); err != nil {
+		t.Fatalf("resume 失败: %v", err)
+	}
+	waitForGoal(t, m, th.ID, func(g *ThreadGoal) bool { return g.Status == GoalComplete })
+}

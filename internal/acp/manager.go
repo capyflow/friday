@@ -28,6 +28,7 @@ import (
 	"time"
 
 	vxagent "github.com/capyflow/vortexagent/agent"
+	"github.com/capyflow/friday/internal/goal"
 	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/capyflow/friday/internal/agent"
@@ -142,6 +143,9 @@ type Thread struct {
 	// 窗口现在占了多少」。ACP 把两者拆成 usage_update 与 PromptResponse.usage
 	// 两条通道，前端也分两栏显示，不混成一句话。
 	TurnUsage *TurnUsage `json:"turnUsage,omitempty"`
+	// Goal 是目标模式的状态块（nil = 未设定）：objective 挂会话，轮末由
+	// finishTurn 的钩子自动续排，直到模型申报达成/预算用尽/用户暂停。见 SetGoal。
+	Goal *ThreadGoal `json:"goal,omitempty"`
 	// CapChoices 记用户手动选过的能力值（capID → value：模型/思考强度/审批模式等）。
 	// agent 侧不一定把这些存进会话（重开后常回默认），所以 Friday 记一份"意图"，
 	// 每次（重）建立会话后按它重放一遍；见 reapplyChoices。
@@ -240,6 +244,102 @@ func imageIDs(imgs []Image) []string {
 		}
 	}
 	return out
+}
+
+// publishGoal 广播目标状态快照（thread.goal.updated；goal 为 nil 表示已清除）。
+// 必须在 m.mu 之外调用（publish 自己要拿锁记轮内日志）。
+func (m *Manager) publishGoal(id string, g *ThreadGoal) {
+	var snap any
+	if g != nil {
+		cp := *g
+		snap = &cp
+	}
+	m.publish(acpSession(id), eventbus.TypeThreadGoal, "", eventbus.Origin{}, map[string]any{"goal": snap})
+}
+
+// SetGoal 控制会话的目标模式（协议无关的自有 goal，见 ThreadGoal）。
+// action：set（objective 必填，立即排入第一轮）/ pause / resume（立即续排）/
+// clear。tokenBudget<=0 = 不限；maxRounds<=0 = 默认。暂停/清除不动正在跑的
+// 轮次（那一轮照常收尾，只是收尾后不再续排）。
+func (m *Manager) SetGoal(id, action, objective string, tokenBudget int64, maxRounds int) (Thread, error) {
+	m.mu.Lock()
+	th := m.threads[id]
+	if th == nil {
+		m.mu.Unlock()
+		return Thread{}, fmt.Errorf("未找到会话 %s", id)
+	}
+	now := time.Now()
+	var snap *ThreadGoal
+	switch action {
+	case "set":
+		objective = strings.TrimSpace(objective)
+		if objective == "" {
+			m.mu.Unlock()
+			return Thread{}, fmt.Errorf("目标内容不能为空")
+		}
+		th.Goal = &ThreadGoal{
+			Objective: objective, Status: GoalActive,
+			TokenBudget: tokenBudget, MaxRounds: maxRounds,
+			CreatedAt: now, UpdatedAt: now,
+		}
+	case "pause":
+		if th.Goal == nil || th.Goal.Status != GoalActive {
+			m.mu.Unlock()
+			return Thread{}, fmt.Errorf("这条会话没有正在运行的目标")
+		}
+		th.Goal.Status = GoalPaused
+		th.Goal.UpdatedAt = now
+	case "resume":
+		if th.Goal == nil {
+			m.mu.Unlock()
+			return Thread{}, fmt.Errorf("这条会话没有设定目标")
+		}
+		if th.Goal.Status == GoalComplete || th.Goal.Status == GoalLimited {
+			m.mu.Unlock()
+			return Thread{}, fmt.Errorf("目标已经结束（%s），要继续请重新设定", th.Goal.Status)
+		}
+		th.Goal.Status = GoalActive
+		th.Goal.BlockedRun = 0
+		th.Goal.UpdatedAt = now
+	case "clear":
+		if th.Goal == nil {
+			m.mu.Unlock()
+			return Thread{}, fmt.Errorf("这条会话没有设定目标")
+		}
+		th.Goal = nil
+	default:
+		m.mu.Unlock()
+		return Thread{}, fmt.Errorf("未知动作 %q（set/pause/resume/clear）", action)
+	}
+	if th.Goal != nil && th.Goal.MaxRounds <= 0 {
+		th.Goal.MaxRounds = defaultGoalMaxRounds
+	}
+	if serr := m.saveLocked(); serr != nil {
+		log.Printf("[智能体] 目标状态落盘失败: %v", serr)
+	}
+	if th.Goal != nil {
+		cp := *th.Goal
+		snap = &cp
+	}
+	m.mu.Unlock()
+
+	if snap != nil {
+		m.publishGoal(id, snap)
+	}
+	// set/resume：立即排入下一轮（走标准 SubmitTurn——队列、串行、双端同步、
+	// 时间线可见，与用户手动提交同一条路）。同步排队失败只记日志：目标还在，
+	// 用户手动发一条消息后的轮末钩子会再次尝试续排。
+	if snap != nil && snap.Status == GoalActive {
+		gc := *snap
+		go func() {
+			prompt := goal.StepPrompt(gc.Objective, gc.Rounds+1, goalMaxRounds(&gc), gc.Progress)
+			if _, err := m.SubmitTurn(context.Background(), id, prompt, nil, eventbus.Origin{Device: "目标续跑"}); err != nil {
+				log.Printf("[智能体] 目标续轮排入失败 thread=%s: %v", id, err)
+			}
+		}()
+	}
+	cp := *th
+	return cp, nil
 }
 
 // TurnResult 是一轮对话的归集结果。
@@ -2135,6 +2235,23 @@ func (m *Manager) StopTurn(id, turnID string) error {
 	if !m.Stop(id) {
 		return errors.New("停止指令没有送达 agent")
 	}
+	// 用户手动停止：目标随之暂停（暂停归用户；resume 继续）。即使 agent 不理会
+	// 取消被强杀，轮末钩子看到 stopped 也会置 paused——这里是即时反馈。
+	m.mu.Lock()
+	var gsnap *ThreadGoal
+	if th := m.threads[id]; th != nil && th.Goal != nil && th.Goal.Status == GoalActive {
+		th.Goal.Status = GoalPaused
+		th.Goal.UpdatedAt = time.Now()
+		if serr := m.saveLocked(); serr != nil {
+			log.Printf("[智能体] 目标状态落盘失败: %v", serr)
+		}
+		cp := *th.Goal
+		gsnap = &cp
+	}
+	m.mu.Unlock()
+	if gsnap != nil {
+		m.publishGoal(id, gsnap)
+	}
 	return nil
 }
 
@@ -3243,7 +3360,114 @@ func (m *Manager) sendTurn(ctx context.Context, id, turnID, text string, imgs []
 	// 从投影 + 投影序号就能拿到全部内容。放在收尾事件之后：最后一条（turn.end /
 	// turn.error）也包含在内，客户端按最后的序号续订不会重放它。
 	m.clearTurnLog(id)
+
+	// 目标模式轮末钩子：只在正常收尾（end_turn / 用户停止）后推进。异常中断
+	// 不自动续——目标保持原状，等用户 resume 或手动发消息后的轮末再续。
+	// 预算与轮数是系统硬约束（到限即停），完成与否由模型按验收纪律申报
+	//（internal/goal 的标记协议），用户手动停止置 paused（暂停归用户）。
+	if keep && (runErr == nil || stopped) {
+		m.mu.Lock()
+		if g := current.Goal; g != nil {
+			advanced := false
+			if stopped {
+				// 用户手动叫停：暂停归用户（Codex 同款），本轮之后不再自动续。
+				// 被打断的这轮不计入轮数。
+				g.Status = GoalPaused
+				g.UpdatedAt = time.Now()
+			} else {
+				g.TokensUsed += result.In + result.Out
+				g.Rounds++
+				g.UpdatedAt = time.Now()
+				state, body := goal.ParseAnswer(result.Answer)
+				switch state {
+				case goal.StateAchieved:
+					g.Status = GoalComplete
+				case goal.StateStalled:
+					g.BlockedRun++
+					if g.BlockedRun >= goal.BlockedThreshold {
+						g.Status = GoalBlocked
+					} else {
+						advanced = true
+					}
+				default:
+					g.BlockedRun = 0
+					advanced = true
+				}
+				if advanced && g.TokenBudget > 0 && g.TokensUsed >= g.TokenBudget {
+					g.Status = GoalLimited
+					advanced = false
+				}
+				if advanced && g.Rounds >= goalMaxRounds(g) {
+					g.Status = GoalLimited
+					advanced = false
+				}
+				// 进展摘要喂下一轮（只留最近 6 条，防投影膨胀）。
+				g.Progress = append(g.Progress, fmt.Sprintf("第 %d 轮：%s", g.Rounds, truncateRunes(body, 200)))
+				if len(g.Progress) > 6 {
+					g.Progress = append([]string{}, g.Progress[len(g.Progress)-6:]...)
+				}
+			}
+			if serr := m.saveLocked(); serr != nil {
+				log.Printf("[智能体] 目标状态落盘失败: %v", serr)
+			}
+			snap := *g
+			rounds, maxRounds := g.Rounds, goalMaxRounds(g)
+			objective := g.Objective
+			progress := append([]string{}, g.Progress...)
+			m.mu.Unlock()
+			m.publishGoal(id, &snap)
+			if advanced {
+				// 续轮走标准提交：服务端队列、串行、双端同步、时间线可见。
+				go func() {
+					prompt := goal.StepPrompt(objective, rounds+1, maxRounds, progress)
+					if _, err := m.SubmitTurn(context.Background(), id, prompt, nil, eventbus.Origin{Device: "目标续跑"}); err != nil {
+						log.Printf("[智能体] 目标续轮失败 thread=%s: %v", id, err)
+					}
+				}()
+			}
+		} else {
+			m.mu.Unlock()
+		}
+	}
 	return result, runErr
+}
+
+// ThreadGoal 状态词。paused/blocked/complete/limited 都是终态（不自动续轮），
+// 只有 active 会推进；paused 归用户（手动停止/显式暂停），limited 归系统
+//（token 预算或轮数上限），blocked 需连续 BlockedThreshold 轮 [受阻]。
+const (
+	GoalActive   = "active"
+	GoalPaused   = "paused"
+	GoalBlocked  = "blocked"
+	GoalComplete = "complete"
+	GoalLimited  = "limited"
+)
+
+// defaultGoalMaxRounds 是轮数上限默认值（与主会话目标引擎的 defaultGoalSteps 同源语义）。
+const defaultGoalMaxRounds = 8
+
+// ThreadGoal 是一个 ACP 会话的目标状态块：objective 挂在会话上，由 Friday
+// 跨轮推进（每轮末自动排入下一轮，走标准队列），直到模型申报达成、预算/轮数
+// 用尽或用户暂停。协议无关——不依赖各家 agent 实现 goal（实测只有 codex-acp 有）。
+type ThreadGoal struct {
+	Objective   string    `json:"objective"`
+	Status      string    `json:"status"`
+	TokenBudget int64     `json:"tokenBudget,omitempty"` // <=0 = 不限
+	TokensUsed  int64     `json:"tokensUsed"`            // 各轮 In+Out 累计
+	MaxRounds   int       `json:"maxRounds,omitempty"`   // <=0 按默认
+	Rounds      int       `json:"rounds"`
+	Progress    []string  `json:"progress,omitempty"`   // 每轮进展摘要，喂下一轮
+	BlockedRun  int       `json:"blockedRun,omitempty"` // 连续 [受阻] 轮数（审计阈值=goal.BlockedThreshold）
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// goalMaxRounds 取有效轮数上限。
+func goalMaxRounds(g *ThreadGoal) int {
+	if g.MaxRounds > 0 {
+		return g.MaxRounds
+	}
+	return defaultGoalMaxRounds
 }
 
 // imageFileIDs 取这轮随消息发出的图片的上传 ID 列表（投影里回显原图用）。
