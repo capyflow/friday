@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/capyflow/friday/internal/goal"
 	"github.com/capyflow/friday/internal/logx"
 	"github.com/capyflow/friday/internal/task"
 	"github.com/capyflow/friday/internal/trace"
@@ -177,7 +178,7 @@ func (r *GoalRunner) Prepare(ctx context.Context, t task.Task) (string, bool, er
 		}
 		trace.End(logx.IDFrom(sctx), answer)
 
-		state, body := parseGoalAnswer(answer)
+		state, body := goal.ParseAnswer(answer)
 		progress = append(progress, fmt.Sprintf("第 %d 步：%s", step, logx.Truncate(body, 300)))
 		if state == "achieved" || state == "stalled" {
 			outcome, final = state, body
@@ -220,47 +221,10 @@ func (r *GoalRunner) stepOpts(t task.Task) []CallOpt {
 
 // stepPrompt 构造单步指令。目标会话是独立的（不含用户聊天），因此把目标原文、
 // 已推进的过程与"什么时候该停"都写清楚。
+// stepPrompt 单步指令：协议与验收纪律在 internal/goal（主会话目标与 ACP 会话
+// 的 ThreadGoal 共用同一套，判定口径必须一致）。
 func (r *GoalRunner) stepPrompt(t task.Task, step, maxSteps int, progress []string) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("你在推进用户的一个人生活管家目标（第 %d 步 / 最多 %d 步）。\n", step, maxSteps))
-	b.WriteString("目标：" + t.Text + "\n")
-	b.WriteString(fmt.Sprintf("当前时间：%s\n", time.Now().Format("2006-01-02 15:04:05 Monday")))
-	if len(progress) > 0 {
-		b.WriteString("已经做过的事：\n" + strings.Join(progress, "\n") + "\n")
-	}
-	b.WriteString(`
-这一步只推进目标的一小步（可以用你的全部工具，但别做与目标无关的事）。
-回答的第一行必须是下列标记之一：
-- [继续] 目标还没完成：第一行写 [继续]，后面简述这一步做了什么、下一步打算做什么。
-- [达成] 目标已经完成：第一行写 [达成]，后面写给用户的结论（用户会收到这条消息）。
-- [受阻] 缺少必要信息或需要用户决定：第一行写 [受阻]，后面说清楚卡在哪、需要用户做什么（不推送，等用户主动看）。
-`)
-	return b.String()
-}
-
-// parseGoalAnswer 解析目标推进协议。缺标记按"继续"处理（保守：不轻易宣布完成）。
-func parseGoalAnswer(answer string) (state, body string) {
-	lines := strings.SplitN(strings.TrimSpace(answer), "\n", 2)
-	first := strings.TrimSpace(lines[0])
-	body = ""
-	if len(lines) == 2 {
-		body = strings.TrimSpace(lines[1])
-	}
-	switch {
-	case strings.HasPrefix(first, "[达成]"):
-		return "achieved", strings.TrimSpace(strings.TrimPrefix(first, "[达成]")) + tail(body)
-	case strings.HasPrefix(first, "[受阻]"):
-		return "stalled", strings.TrimSpace(strings.TrimPrefix(first, "[受阻]")) + tail(body)
-	default:
-		return "continue", strings.TrimSpace(strings.TrimPrefix(first, "[继续]")) + tail(body)
-	}
-}
-
-func tail(body string) string {
-	if body == "" {
-		return ""
-	}
-	return "\n" + body
+	return goal.StepPrompt(t.Text, step, maxSteps, progress)
 }
 
 func (r *GoalRunner) summarize(t task.Task, outcome, final string, maxSteps int, tokens int64) string {
